@@ -1,0 +1,11 @@
+# Hasil kompilasi & file sementara
+*.exe
+*.dll
+*.pdb
+*.tmp
+.gkp_*.tmp
+
+# Folder build IDE (jika ada)
+bin/
+obj/
+.vs/
