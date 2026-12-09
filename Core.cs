@@ -7,6 +7,9 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
+using System.Threading;
+using Windows.Data.Pdf;
+using Windows.Foundation;
 
 namespace GambarKePdf
 {
@@ -16,6 +19,8 @@ namespace GambarKePdf
         public int Rotation;     // 0, 90, 180, 270 (searah jarum jam)
         public bool IsPdf;       // false = gambar, true = halaman dari file PDF
         public int PdfPageIndex; // 0-based jika IsPdf == true
+        public double WidthPt;
+        public double HeightPt;
     }
 
     public class PdfPageInfo
@@ -38,6 +43,7 @@ namespace GambarKePdf
         public int MarginMm;
         public int JpegQuality; // 1..100
         public int MaxPixels;   // sisi terpanjang maksimum (px)
+        public bool CompressPdf; // true = rasterisasi & kompres halaman PDF sesuai kualitas
     }
 
     public static class ImageUtil
@@ -1122,6 +1128,30 @@ namespace GambarKePdf
 
         static string N(double v) { return v.ToString("0.####", Inv); }
 
+        static int WriteJpegPage(FileStream fs, List<long> offs, byte[] jpg, int pw, int ph,
+            double pageW, double pageH, double x, double y, double dw, double dh)
+        {
+            int pageId = offs.Count; offs.Add(0);
+            int contentId = offs.Count; offs.Add(0);
+            int imageId = offs.Count; offs.Add(0);
+
+            offs[pageId] = fs.Position;
+            W(fs, pageId + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + N(pageW) + " " + N(pageH) +
+                  "] /Resources << /XObject << /Im0 " + imageId + " 0 R >> >> /Contents " + contentId + " 0 R >>\nendobj\n");
+
+            string content = "q " + N(dw) + " 0 0 " + N(dh) + " " + N(x) + " " + N(y) + " cm /Im0 Do Q\n";
+            offs[contentId] = fs.Position;
+            W(fs, contentId + " 0 obj\n<< /Length " + content.Length + " >>\nstream\n" + content + "endstream\nendobj\n");
+
+            offs[imageId] = fs.Position;
+            W(fs, imageId + " 0 obj\n<< /Type /XObject /Subtype /Image /Width " + pw + " /Height " + ph +
+                  " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + jpg.Length + " >>\nstream\n");
+            fs.Write(jpg, 0, jpg.Length);
+            W(fs, "\nendstream\nendobj\n");
+
+            return pageId;
+        }
+
         public static void Build(string outPath, IList<PageSpec> pages, PdfSettings st, Action<int> progress)
         {
             int n = pages.Count;
@@ -1156,22 +1186,47 @@ namespace GambarKePdf
                         PageSpec spec = pages[i];
                         if (spec.IsPdf)
                         {
-                            PdfReader reader;
-                            if (!pdfCache.TryGetValue(spec.Path, out reader))
+                            int pid = -1;
+                            if (st.CompressPdf)
                             {
-                                reader = new PdfReader(spec.Path);
-                                pdfCache[spec.Path] = reader;
-                                pdfObjMaps[spec.Path] = new Dictionary<int, int>();
+                                try
+                                {
+                                    using (Bitmap raw = PdfRasterizer.TryRenderPage(spec.Path, spec.PdfPageIndex, spec.WidthPt, spec.HeightPt, st.MaxPixels, false))
+                                    {
+                                        if (raw != null)
+                                        {
+                                            byte[] jpg;
+                                            int pw, ph;
+                                            using (Bitmap bmp = ImageUtil.Rotate(raw, spec.Rotation))
+                                            {
+                                                pw = bmp.Width;
+                                                ph = bmp.Height;
+                                                jpg = EncodeJpeg(bmp, st.JpegQuality);
+                                            }
+                                            double pageW = spec.WidthPt > 0 ? spec.WidthPt : (pw * 72.0 / 96.0);
+                                            double pageH = spec.HeightPt > 0 ? spec.HeightPt : (ph * 72.0 / 96.0);
+                                            if (spec.Rotation == 90 || spec.Rotation == 270) { double t = pageW; pageW = pageH; pageH = t; }
+                                            pid = WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, 0, 0, pageW, pageH);
+                                        }
+                                    }
+                                }
+                                catch { pid = -1; }
                             }
-                            int pid = reader.CopyPageTo(spec.PdfPageIndex, spec.Rotation, fs, offs, pdfObjMaps[spec.Path]);
+                            if (pid < 0)
+                            {
+                                PdfReader reader;
+                                if (!pdfCache.TryGetValue(spec.Path, out reader))
+                                {
+                                    reader = new PdfReader(spec.Path);
+                                    pdfCache[spec.Path] = reader;
+                                    pdfObjMaps[spec.Path] = new Dictionary<int, int>();
+                                }
+                                pid = reader.CopyPageTo(spec.PdfPageIndex, spec.Rotation, fs, offs, pdfObjMaps[spec.Path]);
+                            }
                             pageIds.Add(pid);
                         }
                         else
                         {
-                            int pageId = offs.Count; offs.Add(0);
-                            int contentId = offs.Count; offs.Add(0);
-                            int imageId = offs.Count; offs.Add(0);
-
                             int ow, oh;
                             byte[] jpg;
                             int pw, ph;
@@ -1203,21 +1258,7 @@ namespace GambarKePdf
                                 x = (bw - dw) / 2; y = (bh - dh) / 2;
                             }
 
-                            offs[pageId] = fs.Position;
-                            W(fs, pageId + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + N(pageW) + " " + N(pageH) +
-                                  "] /Resources << /XObject << /Im0 " + imageId + " 0 R >> >> /Contents " + contentId + " 0 R >>\nendobj\n");
-
-                            string content = "q " + N(dw) + " 0 0 " + N(dh) + " " + N(x) + " " + N(y) + " cm /Im0 Do Q\n";
-                            offs[contentId] = fs.Position;
-                            W(fs, contentId + " 0 obj\n<< /Length " + content.Length + " >>\nstream\n" + content + "endstream\nendobj\n");
-
-                            offs[imageId] = fs.Position;
-                            W(fs, imageId + " 0 obj\n<< /Type /XObject /Subtype /Image /Width " + pw + " /Height " + ph +
-                                  " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + jpg.Length + " >>\nstream\n");
-                            fs.Write(jpg, 0, jpg.Length);
-                            W(fs, "\nendstream\nendobj\n");
-
-                            pageIds.Add(pageId);
+                            pageIds.Add(WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, x, y, dw, dh));
                         }
 
                         if (progress != null) progress(i + 1);
@@ -1251,6 +1292,143 @@ namespace GambarKePdf
             finally
             {
                 if (!ok) { try { File.Delete(tmpPath); } catch { } }
+            }
+        }
+    }
+
+    public static class PdfRasterizer
+    {
+        static readonly object sync = new object();
+        static string cachedPath;
+        static Windows.Storage.Streams.InMemoryRandomAccessStream cachedStream;
+        static PdfDocument cachedDoc;
+
+        static T WaitOp<T>(IAsyncOperation<T> op)
+        {
+            using (ManualResetEventSlim ev = new ManualResetEventSlim(false))
+            {
+                op.Completed = delegate { ev.Set(); };
+                if (op.Status == AsyncStatus.Started) ev.Wait();
+                return op.GetResults();
+            }
+        }
+
+        static void WaitAction(IAsyncAction op)
+        {
+            using (ManualResetEventSlim ev = new ManualResetEventSlim(false))
+            {
+                op.Completed = delegate { ev.Set(); };
+                if (op.Status == AsyncStatus.Started) ev.Wait();
+                op.GetResults();
+            }
+        }
+
+        public static void ClearCache()
+        {
+            lock (sync)
+            {
+                cachedDoc = null;
+                cachedPath = null;
+                if (cachedStream != null)
+                {
+                    try { cachedStream.Dispose(); } catch { }
+                    cachedStream = null;
+                }
+            }
+        }
+
+        public static Bitmap TryRenderPage(string path, int pageIndex, double widthPt, double heightPt, int maxPx, bool drawBorder)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+
+            lock (sync)
+            {
+                if (cachedDoc == null || !string.Equals(cachedPath, path, StringComparison.OrdinalIgnoreCase))
+                {
+                    ClearCache();
+                    Windows.Storage.Streams.InMemoryRandomAccessStream inRas = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+                    try
+                    {
+                        byte[] buf = new byte[65536];
+                        using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                        using (Windows.Storage.Streams.DataWriter dw = new Windows.Storage.Streams.DataWriter(inRas.GetOutputStreamAt(0)))
+                        {
+                            int n;
+                            while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+                            {
+                                if (n == buf.Length) dw.WriteBytes(buf);
+                                else
+                                {
+                                    byte[] tail = new byte[n];
+                                    System.Buffer.BlockCopy(buf, 0, tail, 0, n);
+                                    dw.WriteBytes(tail);
+                                }
+                            }
+                            WaitOp(dw.StoreAsync());
+                            WaitOp(dw.FlushAsync());
+                            dw.DetachStream();
+                        }
+                        inRas.Seek(0);
+                        cachedDoc = WaitOp(PdfDocument.LoadFromStreamAsync(inRas));
+                        cachedStream = inRas;
+                        cachedPath = path;
+                    }
+                    catch
+                    {
+                        try { inRas.Dispose(); } catch { }
+                        throw;
+                    }
+                }
+
+                if (cachedDoc == null || pageIndex < 0 || pageIndex >= (int)cachedDoc.PageCount) return null;
+
+                using (PdfPage page = cachedDoc.GetPage((uint)pageIndex))
+                using (Windows.Storage.Streams.InMemoryRandomAccessStream outRas = new Windows.Storage.Streams.InMemoryRandomAccessStream())
+                {
+                    PdfPageRenderOptions opts = new PdfPageRenderOptions();
+                    if (widthPt > 0 && heightPt > 0 && heightPt > widthPt)
+                        opts.DestinationHeight = (uint)maxPx;
+                    else
+                        opts.DestinationWidth = (uint)maxPx;
+
+                    WaitAction(page.RenderToStreamAsync(outRas, opts));
+                    uint len = (uint)outRas.Size;
+                    if (len == 0) return null;
+
+                    byte[] imgBytes = new byte[len];
+                    using (Windows.Storage.Streams.DataReader dr = new Windows.Storage.Streams.DataReader(outRas.GetInputStreamAt(0)))
+                    {
+                        WaitOp(dr.LoadAsync(len));
+                        dr.ReadBytes(imgBytes);
+                        dr.DetachStream();
+                    }
+
+                    using (MemoryStream ms = new MemoryStream(imgBytes))
+                    using (Bitmap tmp = new Bitmap(ms))
+                    {
+                        int tw = tmp.Width, th = tmp.Height;
+                        if (maxPx > 0 && Math.Max(tw, th) > maxPx)
+                        {
+                            double sc = (double)maxPx / Math.Max(tw, th);
+                            tw = Math.Max(1, (int)Math.Round(tw * sc));
+                            th = Math.Max(1, (int)Math.Round(th * sc));
+                        }
+                        Bitmap bmp = new Bitmap(tw, th, PixelFormat.Format24bppRgb);
+                        using (Graphics g = Graphics.FromImage(bmp))
+                        {
+                            g.Clear(Color.White);
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                            g.DrawImage(tmp, 0, 0, tw, th);
+                            if (drawBorder)
+                            {
+                                using (Pen border = new Pen(Color.FromArgb(195, 195, 195)))
+                                    g.DrawRectangle(border, 0, 0, tw - 1, th - 1);
+                            }
+                        }
+                        return bmp;
+                    }
+                }
             }
         }
     }

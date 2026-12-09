@@ -75,7 +75,7 @@ namespace GambarKePdf
         int tileSize;
         bool busy, refreshing;
         Bitmap previewSrc;
-        string previewSrcPath;
+        string previewSrcKey;
         Bitmap previewView;
         readonly string[] startupFiles;
 
@@ -467,24 +467,43 @@ namespace GambarKePdf
             {
                 double pw = it.WidthPt > 0 ? it.WidthPt : 595.28;
                 double ph = it.HeightPt > 0 ? it.HeightPt : 841.89;
-                if (it.Rotation == 90 || it.Rotation == 270) { double t = pw; pw = ph; ph = t; }
-                double wMm = pw * 25.4 / 72.0;
-                double hMm = ph * 25.4 / 72.0;
-                previewView = RenderPdfPreview(it, pw, ph, wMm, hMm);
-                pic.Image = previewView;
+                double rotPw = (it.Rotation == 90 || it.Rotation == 270) ? ph : pw;
+                double rotPh = (it.Rotation == 90 || it.Rotation == 270) ? pw : ph;
+                double wMm = rotPw * 25.4 / 72.0;
+                double hMm = rotPh * 25.4 / 72.0;
+
+                string key = it.Path + "|" + it.PdfPageIndex;
+                if (previewSrc == null || previewSrcKey != key)
+                {
+                    if (previewSrc != null) { previewSrc.Dispose(); previewSrc = null; }
+                    previewSrcKey = key;
+                    try { previewSrc = PdfRasterizer.TryRenderPage(it.Path, it.PdfPageIndex, pw, ph, 1200, true); }
+                    catch { previewSrc = null; }
+                }
+
+                if (previewSrc != null)
+                {
+                    previewView = ImageUtil.Rotate(previewSrc, it.Rotation);
+                    pic.Image = previewView;
+                }
+                else
+                {
+                    previewView = RenderPdfPreview(it, rotPw, rotPh, wMm, hMm);
+                    pic.Image = previewView;
+                }
                 info.Text = string.Format("Halaman {0}  |  {1} (Hal. {2}/{3})  |  {4:0} x {5:0} mm  |  rotasi {6}°",
                     idx + 1, Path.GetFileName(it.Path), it.PdfPageIndex + 1, it.PdfPageCount, wMm, hMm, it.Rotation);
                 return;
             }
             try
             {
-                if (previewSrc == null || previewSrcPath != it.Path)
+                if (previewSrc == null || previewSrcKey != it.Path)
                 {
                     if (previewSrc != null) previewSrc.Dispose();
                     previewSrc = null;
                     int w, h;
                     previewSrc = ImageUtil.Load(it.Path, 1400, out w, out h);
-                    previewSrcPath = it.Path;
+                    previewSrcKey = it.Path;
                 }
                 previewView = ImageUtil.Rotate(previewSrc, it.Rotation);
                 pic.Image = previewView;
@@ -799,14 +818,17 @@ namespace GambarKePdf
                 ps.Rotation = it.Rotation;
                 ps.IsPdf = it.IsPdf;
                 ps.PdfPageIndex = it.PdfPageIndex;
+                ps.WidthPt = it.WidthPt;
+                ps.HeightPt = it.HeightPt;
                 pages.Add(ps);
             }
             PdfSettings st = new PdfSettings();
             st.PageMode = cbPage.SelectedIndex;
             st.MarginMm = new int[] { 0, 5, 10, 20 }[cbMargin.SelectedIndex];
             int q = cbQuality.SelectedIndex;
-            st.JpegQuality = q == 0 ? 90 : (q == 1 ? 78 : 65);
-            st.MaxPixels = q == 0 ? 3200 : (q == 1 ? 2100 : 1500);
+            st.JpegQuality = q == 0 ? 90 : (q == 1 ? 75 : 55);
+            st.MaxPixels = q == 0 ? 3200 : (q == 1 ? 1800 : 1200);
+            st.CompressPdf = q > 0;
 
             SetBusy(true);
             prog.Style = ProgressBarStyle.Continuous;
@@ -945,6 +967,7 @@ namespace GambarKePdf
             items.Clear();
             if (previewView != null) previewView.Dispose();
             if (previewSrc != null) previewSrc.Dispose();
+            PdfRasterizer.ClearCache();
         }
     }
 }
