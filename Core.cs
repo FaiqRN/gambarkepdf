@@ -21,6 +21,8 @@ namespace GambarKePdf
         public int PdfPageIndex; // 0-based jika IsPdf == true
         public double WidthPt;
         public double HeightPt;
+        public double CropLeft, CropTop, CropRight, CropBottom; // fraksi 0..1 dari tepi halaman
+        public bool HasCrop { get { return CropLeft > 0 || CropTop > 0 || CropRight > 0 || CropBottom > 0; } }
     }
 
     public class PdfPageInfo
@@ -205,15 +207,125 @@ namespace GambarKePdf
             }
         }
 
+        /// <summary>Normalisasi sudut rotasi ke 0, 90, 180, atau 270.</summary>
+        public static int NormRot(int deg) { return ((deg % 360) + 360) % 360; }
+
         /// <summary>Mengembalikan salinan baru yang sudah diputar (pemanggil wajib Dispose).</summary>
         public static Bitmap Rotate(Bitmap src, int rotation)
         {
             Bitmap c = (Bitmap)src.Clone();
-            rotation = ((rotation % 360) + 360) % 360;
+            rotation = NormRot(rotation);
             if (rotation == 90) c.RotateFlip(RotateFlipType.Rotate90FlipNone);
             else if (rotation == 180) c.RotateFlip(RotateFlipType.Rotate180FlipNone);
             else if (rotation == 270) c.RotateFlip(RotateFlipType.Rotate270FlipNone);
             return c;
+        }
+
+        public static Bitmap CropNormalized(Bitmap src, double left, double top, double right, double bottom)
+        {
+            if (left <= 0 && top <= 0 && right <= 0 && bottom <= 0)
+                return (Bitmap)src.Clone();
+
+            int w = src.Width, h = src.Height;
+            int x = Math.Max(0, Math.Min(w - 1, (int)Math.Round(left * w)));
+            int y = Math.Max(0, Math.Min(h - 1, (int)Math.Round(top * h)));
+            int cw = Math.Max(1, w - x - (int)Math.Round(right * w));
+            int ch = Math.Max(1, h - y - (int)Math.Round(bottom * h));
+            if (x + cw > w) cw = w - x;
+            if (y + ch > h) ch = h - y;
+
+            Bitmap dst = new Bitmap(cw, ch, PixelFormat.Format24bppRgb);
+            using (Graphics g = Graphics.FromImage(dst))
+            {
+                g.Clear(Color.White);
+                g.DrawImage(src, new Rectangle(0, 0, cw, ch), new Rectangle(x, y, cw, ch), GraphicsUnit.Pixel);
+            }
+            return dst;
+        }
+
+        /// <summary>Deteksi margin putih di sekeliling konten (port dari CropController Stirling-PDF).</summary>
+        public static void DetectContentBounds(Bitmap bmp, out double left, out double top, out double right, out double bottom)
+        {
+            int w = bmp.Width, h = bmp.Height;
+            left = top = right = bottom = 0;
+            if (w < 4 || h < 4) return;
+
+            const int white = 250;
+            int step = (w > 2000 || h > 2000) ? 2 : 1;
+
+            int topPx = 0;
+            bool found = false;
+            for (int y = 0; y < h && !found; y += step)
+            {
+                for (int x = 0; x < w; x += step)
+                {
+                    Color c = bmp.GetPixel(x, y);
+                    if (c.R < white || c.G < white || c.B < white) { topPx = y; found = true; break; }
+                }
+            }
+            if (!found) return; // halaman kosong seluruhnya
+
+            int bottomPx = h - 1;
+            found = false;
+            for (int y = h - 1; y >= topPx && !found; y -= step)
+            {
+                for (int x = 0; x < w; x += step)
+                {
+                    Color c = bmp.GetPixel(x, y);
+                    if (c.R < white || c.G < white || c.B < white) { bottomPx = y; found = true; break; }
+                }
+            }
+
+            int leftPx = 0;
+            found = false;
+            for (int x = 0; x < w && !found; x += step)
+            {
+                for (int y = topPx; y <= bottomPx; y += step)
+                {
+                    Color c = bmp.GetPixel(x, y);
+                    if (c.R < white || c.G < white || c.B < white) { leftPx = x; found = true; break; }
+                }
+            }
+
+            int rightPx = w - 1;
+            found = false;
+            for (int x = w - 1; x >= leftPx && !found; x -= step)
+            {
+                for (int y = topPx; y <= bottomPx; y += step)
+                {
+                    Color c = bmp.GetPixel(x, y);
+                    if (c.R < white || c.G < white || c.B < white) { rightPx = x; found = true; break; }
+                }
+            }
+
+            int pad = Math.Max(2, Math.Min(w, h) / 100);
+            leftPx = Math.Max(0, leftPx - pad);
+            topPx = Math.Max(0, topPx - pad);
+            rightPx = Math.Min(w - 1, rightPx + pad);
+            bottomPx = Math.Min(h - 1, bottomPx + pad);
+
+            left = (double)leftPx / w;
+            top = (double)topPx / h;
+            right = (double)(w - 1 - rightPx) / w;
+            bottom = (double)(h - 1 - bottomPx) / h;
+        }
+
+        static ImageCodecInfo JpegCodec()
+        {
+            foreach (ImageCodecInfo c in ImageCodecInfo.GetImageEncoders())
+                if (c.MimeType == "image/jpeg") return c;
+            throw new InvalidOperationException("Encoder JPEG tidak ditemukan.");
+        }
+
+        public static byte[] EncodeJpeg(Bitmap bmp, int quality)
+        {
+            using (MemoryStream ms = new MemoryStream())
+            using (EncoderParameters ep = new EncoderParameters(1))
+            {
+                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+                bmp.Save(ms, JpegCodec(), ep);
+                return ms.ToArray();
+            }
         }
     }
 
@@ -257,6 +369,7 @@ namespace GambarKePdf
     {
         public readonly string Raw;
         public readonly double Value;
+        public PdfReal(double v) : this(v.ToString("0.####", CultureInfo.InvariantCulture), v) { }
         public PdfReal(string raw, double v) { Raw = raw; Value = v; }
         public override void WriteTo(Stream s, Func<int, int> remapRef) { PdfIO.W(s, Raw); }
     }
@@ -448,28 +561,9 @@ namespace GambarKePdf
             return b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%';
         }
 
-        void SkipWs(ref int pos)
-        {
-            while (pos < data.Length)
-            {
-                byte b = data[pos];
-                if (IsWs(b)) { pos++; continue; }
-                if (b == '%')
-                {
-                    while (pos < data.Length && data[pos] != '\n' && data[pos] != '\r') pos++;
-                    continue;
-                }
-                break;
-            }
-        }
+        void SkipWs(ref int pos) { SkipWsIn(data, ref pos); }
 
-        string ReadToken(ref int pos)
-        {
-            SkipWs(ref pos);
-            int start = pos;
-            while (pos < data.Length && !IsWs(data[pos]) && !IsDelim(data[pos])) pos++;
-            return Encoding.ASCII.GetString(data, start, pos - start);
-        }
+        string ReadToken(ref int pos) { return ReadTokenFrom(data, ref pos); }
 
         bool MatchKeyword(ref int pos, string kw)
         {
@@ -517,6 +611,17 @@ namespace GambarKePdf
             }
         }
 
+        void ReadTrailerMeta(PdfDict d)
+        {
+            if (d.ContainsKey("Encrypt"))
+                throw new InvalidOperationException("PDF terenkripsi / dilindungi kata sandi belum didukung.");
+            if (rootObjNum < 0)
+            {
+                PdfRef rr = d.Get("Root") as PdfRef;
+                if (rr != null) rootObjNum = rr.ObjNum;
+            }
+        }
+
         long ParseClassicXRef(int p)
         {
             p += 4; // "xref"
@@ -547,13 +652,7 @@ namespace GambarKePdf
             }
             PdfDict trailer = ParseValue(ref p, data, false) as PdfDict;
             if (trailer == null) throw new InvalidOperationException("Trailer PDF tidak valid.");
-            if (trailer.ContainsKey("Encrypt"))
-                throw new InvalidOperationException("PDF terenkripsi / dilindungi kata sandi belum didukung.");
-            if (rootObjNum < 0)
-            {
-                PdfRef rr = trailer.Get("Root") as PdfRef;
-                if (rr != null) rootObjNum = rr.ObjNum;
-            }
+            ReadTrailerMeta(trailer);
             PdfInt xrefStm = trailer.Get("XRefStm") as PdfInt;
             if (xrefStm != null && xrefStm.Value > 0 && xrefStm.Value < data.Length)
                 ParseXRefStream((int)xrefStm.Value);
@@ -568,13 +667,7 @@ namespace GambarKePdf
             if (!MatchKeyword(ref p, "obj")) throw new InvalidOperationException("Objek XRef stream tidak valid.");
             PdfStream stm = ParseValue(ref p, data, true) as PdfStream;
             if (stm == null) throw new InvalidOperationException("Stream XRef PDF tidak valid.");
-            if (stm.Dict.ContainsKey("Encrypt"))
-                throw new InvalidOperationException("PDF terenkripsi / dilindungi kata sandi belum didukung.");
-            if (rootObjNum < 0)
-            {
-                PdfRef rr = stm.Dict.Get("Root") as PdfRef;
-                if (rr != null) rootObjNum = rr.ObjNum;
-            }
+            ReadTrailerMeta(stm.Dict);
 
             byte[] raw = DecodeStream(stm);
             PdfArray wArr = stm.Dict.Get("W") as PdfArray;
@@ -984,7 +1077,7 @@ namespace GambarKePdf
                     w = Math.Abs(x2 - x1);
                     h = Math.Abs(y2 - y1);
                 }
-                int normRot = ((rot % 360) + 360) % 360;
+                int normRot = ImageUtil.NormRot(rot);
                 if (normRot == 90 || normRot == 270) { double t = w; w = h; h = t; }
 
                 PageNode pn = new PageNode();
@@ -1020,6 +1113,12 @@ namespace GambarKePdf
 
         public int CopyPageTo(int pageIndex, int userRotation, Stream outStream, List<long> offs, Dictionary<int, int> objMap)
         {
+            return CopyPageTo(pageIndex, userRotation, 0, 0, 0, 0, outStream, offs, objMap);
+        }
+
+        public int CopyPageTo(int pageIndex, int userRotation, double cropL, double cropT, double cropR, double cropB,
+            Stream outStream, List<long> offs, Dictionary<int, int> objMap)
+        {
             PageNode pn = pages[pageIndex];
             PdfDict newPage = new PdfDict();
             foreach (KeyValuePair<string, PdfVal> kv in pn.PageDict.Entries)
@@ -1033,32 +1132,62 @@ namespace GambarKePdf
             if (!newPage.ContainsKey("CropBox") && pn.InheritedCropBox != null) newPage.Set("CropBox", pn.InheritedCropBox);
             if (!newPage.ContainsKey("Resources") && pn.InheritedResources != null) newPage.Set("Resources", pn.InheritedResources);
 
-            int totalRot = (((pn.EffectiveRotate + userRotation) % 360) + 360) % 360;
+            int totalRot = ImageUtil.NormRot(pn.EffectiveRotate + userRotation);
             if (totalRot != 0) newPage.Set("Rotate", new PdfInt(totalRot));
             else newPage.Remove("Rotate");
+
+            if (cropL > 0 || cropT > 0 || cropR > 0 || cropB > 0)
+            {
+                PdfArray box = Resolve(newPage.Get("CropBox") ?? newPage.Get("MediaBox")) as PdfArray;
+                double x1 = 0, y1 = 0, x2 = 595.28, y2 = 841.89;
+                if (box != null && box.Items.Count >= 4)
+                {
+                    x1 = AsDouble(Resolve(box.Items[0]));
+                    y1 = AsDouble(Resolve(box.Items[1]));
+                    x2 = AsDouble(Resolve(box.Items[2]));
+                    y2 = AsDouble(Resolve(box.Items[3]));
+                    if (x2 < x1) { double t = x1; x1 = x2; x2 = t; }
+                    if (y2 < y1) { double t = y1; y1 = y2; y2 = t; }
+                }
+
+                // Petakan margin visual (L, T, R, B) ke koordinat PDF mentah (origin kiri-bawah) sesuai totalRot
+                double rL = cropL, rB = cropB, rR = cropR, rT = cropT;
+                if (totalRot == 90) { rB = cropL; rL = cropT; rT = cropR; rR = cropB; }
+                else if (totalRot == 180) { rR = cropL; rT = cropB; rL = cropR; rB = cropT; }
+                else if (totalRot == 270) { rT = cropL; rR = cropT; rB = cropR; rL = cropB; }
+
+                double w = x2 - x1, h = y2 - y1;
+                PdfArray croppedBox = new PdfArray();
+                croppedBox.Items.Add(new PdfReal(x1 + rL * w));
+                croppedBox.Items.Add(new PdfReal(y1 + rB * h));
+                croppedBox.Items.Add(new PdfReal(x2 - rR * w));
+                croppedBox.Items.Add(new PdfReal(y2 - rT * h));
+                newPage.Set("MediaBox", croppedBox);
+                newPage.Set("CropBox", croppedBox);
+            }
 
             int newPageId = offs.Count;
             offs.Add(0);
             Queue<int> queue = new Queue<int>();
             EnqueueRefs(newPage, objMap, offs, queue);
-
-            offs[newPageId] = outStream.Position;
-            PdfIO.W(outStream, newPageId + " 0 obj\n");
-            newPage.WriteTo(outStream, delegate(int oldId) { return objMap[oldId]; });
-            PdfIO.W(outStream, "\nendobj\n");
+            WriteObj(outStream, offs, newPageId, newPage, objMap);
 
             while (queue.Count > 0)
             {
                 int oldId = queue.Dequeue();
-                int newId = objMap[oldId];
                 PdfVal val = GetObject(oldId);
                 EnqueueRefs(val, objMap, offs, queue);
-                offs[newId] = outStream.Position;
-                PdfIO.W(outStream, newId + " 0 obj\n");
-                val.WriteTo(outStream, delegate(int id) { return objMap[id]; });
-                PdfIO.W(outStream, "\nendobj\n");
+                WriteObj(outStream, offs, objMap[oldId], val, objMap);
             }
             return newPageId;
+        }
+
+        static void WriteObj(Stream s, List<long> offs, int id, PdfVal val, Dictionary<int, int> objMap)
+        {
+            offs[id] = s.Position;
+            PdfIO.W(s, id + " 0 obj\n");
+            val.WriteTo(s, delegate(int oldId) { return objMap[oldId]; });
+            PdfIO.W(s, "\nendobj\n");
         }
 
         static void EnqueueRefs(PdfVal v, Dictionary<int, int> objMap, List<long> offs, Queue<int> queue)
@@ -1102,28 +1231,15 @@ namespace GambarKePdf
     {
         static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
 
-        static ImageCodecInfo JpegCodec()
+        static byte[] EncodeRotatedJpeg(Bitmap src, int rotation, double cropL, double cropT, double cropR, double cropB, int quality, out int pw, out int ph)
         {
-            foreach (ImageCodecInfo c in ImageCodecInfo.GetImageEncoders())
-                if (c.MimeType == "image/jpeg") return c;
-            throw new InvalidOperationException("Encoder JPEG tidak ditemukan.");
-        }
-
-        static byte[] EncodeJpeg(Bitmap bmp, int quality)
-        {
-            using (MemoryStream ms = new MemoryStream())
-            using (EncoderParameters ep = new EncoderParameters(1))
+            using (Bitmap rot = ImageUtil.Rotate(src, rotation))
+            using (Bitmap bmp = ImageUtil.CropNormalized(rot, cropL, cropT, cropR, cropB))
             {
-                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
-                bmp.Save(ms, JpegCodec(), ep);
-                return ms.ToArray();
+                pw = bmp.Width;
+                ph = bmp.Height;
+                return ImageUtil.EncodeJpeg(bmp, quality);
             }
-        }
-
-        static void W(Stream s, string text)
-        {
-            byte[] b = Encoding.ASCII.GetBytes(text);
-            s.Write(b, 0, b.Length);
         }
 
         static string N(double v) { return v.ToString("0.####", Inv); }
@@ -1136,18 +1252,18 @@ namespace GambarKePdf
             int imageId = offs.Count; offs.Add(0);
 
             offs[pageId] = fs.Position;
-            W(fs, pageId + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + N(pageW) + " " + N(pageH) +
+            PdfIO.W(fs, pageId + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + N(pageW) + " " + N(pageH) +
                   "] /Resources << /XObject << /Im0 " + imageId + " 0 R >> >> /Contents " + contentId + " 0 R >>\nendobj\n");
 
             string content = "q " + N(dw) + " 0 0 " + N(dh) + " " + N(x) + " " + N(y) + " cm /Im0 Do Q\n";
             offs[contentId] = fs.Position;
-            W(fs, contentId + " 0 obj\n<< /Length " + content.Length + " >>\nstream\n" + content + "endstream\nendobj\n");
+            PdfIO.W(fs, contentId + " 0 obj\n<< /Length " + content.Length + " >>\nstream\n" + content + "endstream\nendobj\n");
 
             offs[imageId] = fs.Position;
-            W(fs, imageId + " 0 obj\n<< /Type /XObject /Subtype /Image /Width " + pw + " /Height " + ph +
+            PdfIO.W(fs, imageId + " 0 obj\n<< /Type /XObject /Subtype /Image /Width " + pw + " /Height " + ph +
                   " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + jpg.Length + " >>\nstream\n");
             fs.Write(jpg, 0, jpg.Length);
-            W(fs, "\nendstream\nendobj\n");
+            PdfIO.W(fs, "\nendstream\nendobj\n");
 
             return pageId;
         }
@@ -1175,11 +1291,11 @@ namespace GambarKePdf
 
                 using (FileStream fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
                 {
-                    W(fs, "%PDF-1.4\n");
+                    PdfIO.W(fs, "%PDF-1.4\n");
                     fs.Write(new byte[] { 0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A }, 0, 6);
 
                     offs[1] = fs.Position;
-                    W(fs, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+                    PdfIO.W(fs, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
 
                     for (int i = 0; i < n; i++)
                     {
@@ -1195,17 +1311,13 @@ namespace GambarKePdf
                                     {
                                         if (raw != null)
                                         {
-                                            byte[] jpg;
                                             int pw, ph;
-                                            using (Bitmap bmp = ImageUtil.Rotate(raw, spec.Rotation))
-                                            {
-                                                pw = bmp.Width;
-                                                ph = bmp.Height;
-                                                jpg = EncodeJpeg(bmp, st.JpegQuality);
-                                            }
+                                            byte[] jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, out pw, out ph);
                                             double pageW = spec.WidthPt > 0 ? spec.WidthPt : (pw * 72.0 / 96.0);
                                             double pageH = spec.HeightPt > 0 ? spec.HeightPt : (ph * 72.0 / 96.0);
                                             if (spec.Rotation == 90 || spec.Rotation == 270) { double t = pageW; pageW = pageH; pageH = t; }
+                                            pageW = Math.Max(1.0, pageW * (1.0 - spec.CropLeft - spec.CropRight));
+                                            pageH = Math.Max(1.0, pageH * (1.0 - spec.CropTop - spec.CropBottom));
                                             pid = WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, 0, 0, pageW, pageH);
                                         }
                                     }
@@ -1221,22 +1333,16 @@ namespace GambarKePdf
                                     pdfCache[spec.Path] = reader;
                                     pdfObjMaps[spec.Path] = new Dictionary<int, int>();
                                 }
-                                pid = reader.CopyPageTo(spec.PdfPageIndex, spec.Rotation, fs, offs, pdfObjMaps[spec.Path]);
+                                pid = reader.CopyPageTo(spec.PdfPageIndex, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, fs, offs, pdfObjMaps[spec.Path]);
                             }
                             pageIds.Add(pid);
                         }
                         else
                         {
-                            int ow, oh;
+                            int ow, oh, pw, ph;
                             byte[] jpg;
-                            int pw, ph;
                             using (Bitmap raw = ImageUtil.Load(spec.Path, st.MaxPixels, out ow, out oh))
-                            using (Bitmap bmp = ImageUtil.Rotate(raw, spec.Rotation))
-                            {
-                                pw = bmp.Width;
-                                ph = bmp.Height;
-                                jpg = EncodeJpeg(bmp, st.JpegQuality);
-                            }
+                                jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, out pw, out ph);
 
                             double pageW, pageH, x, y, dw, dh;
                             if (st.PageMode == 2)
@@ -1267,11 +1373,11 @@ namespace GambarKePdf
                     StringBuilder kids = new StringBuilder();
                     for (int i = 0; i < pageIds.Count; i++) kids.Append(pageIds[i]).Append(" 0 R ");
                     offs[2] = fs.Position;
-                    W(fs, "2 0 obj\n<< /Type /Pages /Count " + pageIds.Count + " /Kids [ " + kids + "] >>\nendobj\n");
+                    PdfIO.W(fs, "2 0 obj\n<< /Type /Pages /Count " + pageIds.Count + " /Kids [ " + kids + "] >>\nendobj\n");
 
                     int infoId = offs.Count;
                     offs.Add(fs.Position);
-                    W(fs, infoId + " 0 obj\n<< /Producer (Gambar ke PDF) /CreationDate (D:" +
+                    PdfIO.W(fs, infoId + " 0 obj\n<< /Producer (Gambar ke PDF) /CreationDate (D:" +
                           DateTime.Now.ToString("yyyyMMddHHmmss", Inv) + ") >>\nendobj\n");
 
                     long xrefPos = fs.Position;
@@ -1282,7 +1388,7 @@ namespace GambarKePdf
                         sb.Append(offs[k].ToString("D10", Inv)).Append(" 00000 n \n");
                     sb.Append("trailer\n<< /Size ").Append(offs.Count).Append(" /Root 1 0 R /Info ").Append(infoId)
                       .Append(" 0 R >>\nstartxref\n").Append(xrefPos).Append("\n%%EOF\n");
-                    W(fs, sb.ToString());
+                    PdfIO.W(fs, sb.ToString());
                 }
 
                 if (File.Exists(outPath)) File.Delete(outPath);
@@ -1430,6 +1536,195 @@ namespace GambarKePdf
                     }
                 }
             }
+        }
+    }
+
+    public static class PdfSplitter
+    {
+        public static List<List<int>> SplitEveryN(int totalPages, int everyN)
+        {
+            if (totalPages <= 0) throw new ArgumentException("Tidak ada halaman untuk dipisah.");
+            if (everyN < 1) throw new ArgumentException("Jumlah halaman per file minimal 1.");
+            List<List<int>> groups = new List<List<int>>();
+            for (int i = 0; i < totalPages; i += everyN)
+            {
+                List<int> g = new List<int>();
+                int end = Math.Min(totalPages, i + everyN);
+                for (int p = i; p < end; p++) g.Add(p);
+                groups.Add(g);
+            }
+            return groups;
+        }
+
+        /// <summary>
+        /// Mem-parse ekspresi rentang halaman (1-based) menjadi kelompok indeks 0-based.
+        /// Contoh: "1-3, 4-5, 6" atau "all".
+        /// </summary>
+        public static List<List<int>> ParseRanges(string expr, int totalPages)
+        {
+            if (totalPages <= 0) throw new ArgumentException("Tidak ada halaman untuk dipisah.");
+            string trimmed = (expr ?? "").Trim();
+            if (trimmed.Length == 0)
+                throw new ArgumentException("Masukkan rentang halaman (contoh: 1-3, 4-6).");
+
+            if (string.Equals(trimmed, "all", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(trimmed, "semua", StringComparison.OrdinalIgnoreCase))
+            {
+                return SplitEveryN(totalPages, 1);
+            }
+
+            List<List<int>> groups = new List<List<int>>();
+            string[] parts = trimmed.Split(',');
+            foreach (string rawPart in parts)
+            {
+                string part = rawPart.Trim();
+                if (part.Length == 0)
+                    throw new ArgumentException("Format rentang tidak valid (ada bagian kosong).");
+
+                int dash = part.IndexOf('-');
+                List<int> g = new List<int>();
+                if (dash < 0)
+                {
+                    int p;
+                    if (!int.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out p) ||
+                        p < 1 || p > totalPages)
+                    {
+                        throw new ArgumentException("Nomor halaman tidak valid: \"" + part + "\" (harus 1.." + totalPages + ").");
+                    }
+                    g.Add(p - 1);
+                }
+                else
+                {
+                    string left = part.Substring(0, dash).Trim();
+                    string right = part.Substring(dash + 1).Trim();
+                    int a, b;
+                    if (!int.TryParse(left, NumberStyles.Integer, CultureInfo.InvariantCulture, out a) ||
+                        !int.TryParse(right, NumberStyles.Integer, CultureInfo.InvariantCulture, out b) ||
+                        a < 1 || b < 1 || a > totalPages || b > totalPages || a > b)
+                    {
+                        throw new ArgumentException("Rentang halaman tidak valid: \"" + part + "\" (harus 1.." + totalPages + ").");
+                    }
+                    for (int p = a; p <= b; p++) g.Add(p - 1);
+                }
+                groups.Add(g);
+            }
+            return groups;
+        }
+
+        public static List<string> SplitToFiles(
+            string outputDir,
+            string baseName,
+            IList<PageSpec> pages,
+            IList<List<int>> groups,
+            PdfSettings st,
+            Action<int> progress)
+        {
+            if (pages == null || pages.Count == 0)
+                throw new InvalidOperationException("Tidak ada halaman untuk dipisah.");
+            if (groups == null || groups.Count == 0)
+                throw new InvalidOperationException("Tidak ada kelompok halaman untuk disimpan.");
+
+            string safeBase = SanitizeFileName(baseName, "Split");
+            Directory.CreateDirectory(outputDir);
+
+            List<string> created = new List<string>(groups.Count);
+            int padWidth = Math.Max(1, groups.Count.ToString(CultureInfo.InvariantCulture).Length);
+
+            for (int i = 0; i < groups.Count; i++)
+            {
+                List<int> idxs = groups[i];
+                List<PageSpec> chunk = new List<PageSpec>(idxs.Count);
+                for (int j = 0; j < idxs.Count; j++) chunk.Add(pages[idxs[j]]);
+
+                string num = (i + 1).ToString(CultureInfo.InvariantCulture).PadLeft(padWidth, '0');
+                string outFile = Path.Combine(outputDir, safeBase + "_" + num + ".pdf");
+                PdfBuilder.Build(outFile, chunk, st, null);
+                created.Add(outFile);
+                if (progress != null) progress(i + 1);
+            }
+            return created;
+        }
+
+        internal static string SanitizeFileName(string name, string fallback)
+        {
+            string s = (name ?? "").Trim();
+            foreach (char c in Path.GetInvalidFileNameChars())
+                s = s.Replace(c, '_');
+            return s.Length > 0 ? s : fallback;
+        }
+    }
+
+    public static class PdfImageExporter
+    {
+        public static List<string> ExportToFiles(
+            string outputDir,
+            string baseName,
+            IList<PageSpec> pages,
+            bool useJpg,
+            int dpi,
+            int jpegQuality,
+            Action<int> progress)
+        {
+            if (pages == null || pages.Count == 0)
+                throw new InvalidOperationException("Tidak ada halaman untuk diekspor.");
+            if (dpi < 36 || dpi > 600)
+                throw new ArgumentException("DPI harus antara 36 dan 600.");
+
+            string safeBase = PdfSplitter.SanitizeFileName(baseName, "Halaman");
+            Directory.CreateDirectory(outputDir);
+
+            string ext = useJpg ? ".jpg" : ".png";
+            int padWidth = Math.Max(1, pages.Count.ToString(CultureInfo.InvariantCulture).Length);
+            List<string> created = new List<string>(pages.Count);
+
+            for (int i = 0; i < pages.Count; i++)
+            {
+                PageSpec spec = pages[i];
+                double maxPt = Math.Max(spec.WidthPt, spec.HeightPt);
+                int maxPx = maxPt > 0
+                    ? Math.Max(100, (int)Math.Round(maxPt * dpi / 72.0))
+                    : Math.Max(100, (int)Math.Round(11.69 * dpi));
+
+                Bitmap raw = null;
+                try
+                {
+                    if (spec.IsPdf)
+                    {
+                        raw = PdfRasterizer.TryRenderPage(spec.Path, spec.PdfPageIndex, spec.WidthPt, spec.HeightPt, maxPx, false);
+                        if (raw == null)
+                            throw new InvalidOperationException("Gagal merender halaman PDF ke-" + (spec.PdfPageIndex + 1) + " dari " + Path.GetFileName(spec.Path));
+                    }
+                    else
+                    {
+                        int ow, oh;
+                        raw = ImageUtil.Load(spec.Path, maxPx, out ow, out oh);
+                    }
+
+                    using (Bitmap rotated = ImageUtil.Rotate(raw, spec.Rotation))
+                    using (Bitmap cropped = ImageUtil.CropNormalized(rotated, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom))
+                    {
+                        string num = (i + 1).ToString(CultureInfo.InvariantCulture).PadLeft(padWidth, '0');
+                        string outFile = Path.Combine(outputDir, safeBase + "_" + num + ext);
+                        if (useJpg)
+                        {
+                            byte[] jpg = ImageUtil.EncodeJpeg(cropped, jpegQuality);
+                            File.WriteAllBytes(outFile, jpg);
+                        }
+                        else
+                        {
+                            cropped.Save(outFile, ImageFormat.Png);
+                        }
+                        created.Add(outFile);
+                    }
+                }
+                finally
+                {
+                    if (raw != null) raw.Dispose();
+                }
+
+                if (progress != null) progress(i + 1);
+            }
+            return created;
         }
     }
 }

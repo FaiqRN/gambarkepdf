@@ -9,3 +9,5 @@
 bin/
 obj/
 .vs/
+Stirling-PDF-main/
+*AGENTS.md

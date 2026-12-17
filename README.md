@@ -43,3 +43,18 @@ Tidak perlu menginstal Visual Studio atau .NET SDK tambahan. Cukup gunakan compi
 
 > **Catatan Windows 11 Smart App Control:**  
 > File `.exe` hasil kompilasi lokal tidak memiliki tanda tangan digital (*Code Signing*), sehingga **Smart App Control** di Windows 11 dapat memblokirnya. Untuk distribusi publik, tandatangani `GambarKePdf.exe` menggunakan sertifikat *Code Signing* resmi sebelum dibagikan melalui **GitHub Releases**.
+
+
+---
+
+## Copyright & Usage
+
+Copyright © 2026 Faiq Ramzy Nabigah. All rights reserved.
+
+GambarKePdf is a proprietary software project. Its source code is publicly available for portfolio and educational viewing purposes only.
+
+No license is granted to use, copy, modify, redistribute, or create derivative works from this source code without prior written permission from the copyright holder.
+
+The compiled application (`GambarKePdf.exe`) may be downloaded and used for personal purposes.
+
+For other permissions or inquiries, please contact the copyright holder.

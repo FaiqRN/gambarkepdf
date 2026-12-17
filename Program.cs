@@ -35,9 +35,19 @@ namespace GambarKePdf
         public int PdfPageCount;
         public double WidthPt;
         public double HeightPt;
+        public double CropL, CropT, CropR, CropB;
+        public bool HasCrop { get { return CropL > 0 || CropT > 0 || CropR > 0 || CropB > 0; } }
         public Bitmap Thumb;   // thumbnail berorientasi benar, tanpa rotasi pengguna (null untuk PDF)
         public Bitmap Tile;    // ubin untuk ListView (sudah dirotasi); null = perlu dibuat ulang
         public int W, H;       // ukuran asli (px) untuk gambar
+
+        public Item Clone()
+        {
+            Item cp = (Item)MemberwiseClone();
+            cp.Tile = null;
+            cp.Thumb = Thumb != null ? (Bitmap)Thumb.Clone() : null;
+            return cp;
+        }
 
         public void Dispose()
         {
@@ -247,6 +257,7 @@ namespace GambarKePdf
             tools.Items.Add(new ToolStripSeparator());
             tools.Items.Add(MakeButton("Putar Kiri", "Putar 90° berlawanan arah jarum jam (Ctrl+Kiri)", delegate { RotateSelected(-90); }));
             tools.Items.Add(MakeButton("Putar Kanan", "Putar 90° searah jarum jam (Ctrl+Kanan)", delegate { RotateSelected(90); }));
+            tools.Items.Add(MakeButton("Potong...", "Potong tepi halaman terpilih (Crop)", delegate { CropSelected(); }));
             tools.Items.Add(new ToolStripSeparator());
             tools.Items.Add(MakeButton("Naik", "Pindah ke halaman sebelumnya (Ctrl+Atas)", delegate { MoveSelected(-1); }));
             tools.Items.Add(MakeButton("Turun", "Pindah ke halaman berikutnya (Ctrl+Bawah)", delegate { MoveSelected(1); }));
@@ -254,6 +265,9 @@ namespace GambarKePdf
             tools.Items.Add(new ToolStripSeparator());
             tools.Items.Add(MakeButton("Hapus", "Hapus halaman terpilih dari daftar (Delete). File asli tidak dihapus.", delegate { DeleteSelected(); }));
             tools.Items.Add(MakeButton("Kosongkan", "Hapus semua halaman dari daftar", delegate { ClearAll(); }));
+            tools.Items.Add(new ToolStripSeparator());
+            tools.Items.Add(MakeButton("Pisah PDF...", "Pisah daftar halaman menjadi beberapa file PDF terpisah", delegate { SplitPdf(); }));
+            tools.Items.Add(MakeButton("Ekspor Gambar...", "Ekspor halaman menjadi file gambar PNG atau JPG", delegate { ExportImages(); }));
 
             // ---- status
             status = new StatusStrip();
@@ -327,7 +341,7 @@ namespace GambarKePdf
             {
                 ToolStripButton b = t as ToolStripButton;
                 if (b == null || b.Text == "Tambah File") continue;
-                b.Enabled = b.Text == "Kosongkan" ? has : sel;
+                b.Enabled = (b.Text == "Kosongkan" || b.Text == "Pisah PDF..." || b.Text == "Ekspor Gambar...") ? has : sel;
             }
             btnSave.Enabled = has;
             btnSave.BackColor = has ? Color.FromArgb(0, 103, 192) : Color.FromArgb(160, 175, 190);
@@ -385,21 +399,24 @@ namespace GambarKePdf
         Bitmap MakeTile(Item it)
         {
             if (it.IsPdf) return MakePdfTile(it);
-            Bitmap rot = ImageUtil.Rotate(it.Thumb, it.Rotation);
-            Bitmap tile = new Bitmap(tileSize, tileSize);
-            using (Graphics g = Graphics.FromImage(tile))
+            using (Bitmap rot = ImageUtil.Rotate(it.Thumb, it.Rotation))
+            using (Bitmap cropped = it.HasCrop ? ImageUtil.CropNormalized(rot, it.CropL, it.CropT, it.CropR, it.CropB) : null)
             {
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                int pad = S(6);
-                double sc = Math.Min((tileSize - 2.0 * pad) / rot.Width, (tileSize - 2.0 * pad) / rot.Height);
-                int w = Math.Max(1, (int)(rot.Width * sc)), h = Math.Max(1, (int)(rot.Height * sc));
-                Rectangle r = new Rectangle((tileSize - w) / 2, (tileSize - h) / 2, w, h);
-                g.DrawImage(rot, r);
-                using (Pen p = new Pen(Color.FromArgb(190, 190, 190)))
-                    g.DrawRectangle(p, r.X, r.Y, r.Width - 1, r.Height - 1);
+                Bitmap src = cropped ?? rot;
+                Bitmap tile = new Bitmap(tileSize, tileSize);
+                using (Graphics g = Graphics.FromImage(tile))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    int pad = S(6);
+                    double sc = Math.Min((tileSize - 2.0 * pad) / src.Width, (tileSize - 2.0 * pad) / src.Height);
+                    int w = Math.Max(1, (int)(src.Width * sc)), h = Math.Max(1, (int)(src.Height * sc));
+                    Rectangle r = new Rectangle((tileSize - w) / 2, (tileSize - h) / 2, w, h);
+                    g.DrawImage(src, r);
+                    using (Pen p = new Pen(Color.FromArgb(190, 190, 190)))
+                        g.DrawRectangle(p, r.X, r.Y, r.Width - 1, r.Height - 1);
+                }
+                return tile;
             }
-            rot.Dispose();
-            return tile;
         }
 
         Bitmap MakePdfTile(Item it)
@@ -408,6 +425,11 @@ namespace GambarKePdf
             double pw = it.WidthPt > 0 ? it.WidthPt : 595.28;
             double ph = it.HeightPt > 0 ? it.HeightPt : 841.89;
             if (it.Rotation == 90 || it.Rotation == 270) { double t = pw; pw = ph; ph = t; }
+            if (it.HasCrop)
+            {
+                pw = Math.Max(10, pw * (1.0 - it.CropL - it.CropR));
+                ph = Math.Max(10, ph * (1.0 - it.CropT - it.CropB));
+            }
 
             using (Graphics g = Graphics.FromImage(tile))
             {
@@ -463,52 +485,59 @@ namespace GambarKePdf
             int idx = lv.SelectedIndices[0];
             if (idx >= items.Count) return;
             Item it = items[idx];
-            if (it.IsPdf)
-            {
-                double pw = it.WidthPt > 0 ? it.WidthPt : 595.28;
-                double ph = it.HeightPt > 0 ? it.HeightPt : 841.89;
-                double rotPw = (it.Rotation == 90 || it.Rotation == 270) ? ph : pw;
-                double rotPh = (it.Rotation == 90 || it.Rotation == 270) ? pw : ph;
-                double wMm = rotPw * 25.4 / 72.0;
-                double hMm = rotPh * 25.4 / 72.0;
+            string key = it.IsPdf ? it.Path + "|" + it.PdfPageIndex : it.Path;
 
-                string key = it.Path + "|" + it.PdfPageIndex;
+            try
+            {
                 if (previewSrc == null || previewSrcKey != key)
                 {
                     if (previewSrc != null) { previewSrc.Dispose(); previewSrc = null; }
                     previewSrcKey = key;
-                    try { previewSrc = PdfRasterizer.TryRenderPage(it.Path, it.PdfPageIndex, pw, ph, 1200, true); }
-                    catch { previewSrc = null; }
+                    if (it.IsPdf)
+                    {
+                        double pw0 = it.WidthPt > 0 ? it.WidthPt : 595.28;
+                        double ph0 = it.HeightPt > 0 ? it.HeightPt : 841.89;
+                        try { previewSrc = PdfRasterizer.TryRenderPage(it.Path, it.PdfPageIndex, pw0, ph0, 1200, true); }
+                        catch { previewSrc = null; }
+                    }
+                    else
+                    {
+                        int w, h;
+                        previewSrc = ImageUtil.Load(it.Path, 1400, out w, out h);
+                    }
                 }
 
-                if (previewSrc != null)
+                if (it.IsPdf)
                 {
-                    previewView = ImageUtil.Rotate(previewSrc, it.Rotation);
+                    double pw = it.WidthPt > 0 ? it.WidthPt : 595.28;
+                    double ph = it.HeightPt > 0 ? it.HeightPt : 841.89;
+                    double rotPw = (it.Rotation == 90 || it.Rotation == 270) ? ph : pw;
+                    double rotPh = (it.Rotation == 90 || it.Rotation == 270) ? pw : ph;
+                    double wMm = rotPw * (1.0 - it.CropL - it.CropR) * 25.4 / 72.0;
+                    double hMm = rotPh * (1.0 - it.CropT - it.CropB) * 25.4 / 72.0;
+                    if (previewSrc != null)
+                    {
+                        using (Bitmap rot = ImageUtil.Rotate(previewSrc, it.Rotation))
+                            previewView = ImageUtil.CropNormalized(rot, it.CropL, it.CropT, it.CropR, it.CropB);
+                    }
+                    else
+                    {
+                        previewView = RenderPdfPreview(it, rotPw, rotPh, wMm, hMm);
+                    }
                     pic.Image = previewView;
+                    info.Text = string.Format("Halaman {0}  |  {1} (Hal. {2}/{3})  |  {4:0} x {5:0} mm  |  rotasi {6}°{7}",
+                        idx + 1, Path.GetFileName(it.Path), it.PdfPageIndex + 1, it.PdfPageCount, wMm, hMm, it.Rotation,
+                        it.HasCrop ? "  |  crop" : "");
                 }
                 else
                 {
-                    previewView = RenderPdfPreview(it, rotPw, rotPh, wMm, hMm);
+                    using (Bitmap rot = ImageUtil.Rotate(previewSrc, it.Rotation))
+                        previewView = ImageUtil.CropNormalized(rot, it.CropL, it.CropT, it.CropR, it.CropB);
                     pic.Image = previewView;
+                    info.Text = string.Format("Halaman {0}  |  {1}  |  {2} x {3} px  |  rotasi {4}°{5}",
+                        idx + 1, Path.GetFileName(it.Path), it.W, it.H, it.Rotation,
+                        it.HasCrop ? "  |  crop" : "");
                 }
-                info.Text = string.Format("Halaman {0}  |  {1} (Hal. {2}/{3})  |  {4:0} x {5:0} mm  |  rotasi {6}°",
-                    idx + 1, Path.GetFileName(it.Path), it.PdfPageIndex + 1, it.PdfPageCount, wMm, hMm, it.Rotation);
-                return;
-            }
-            try
-            {
-                if (previewSrc == null || previewSrcKey != it.Path)
-                {
-                    if (previewSrc != null) previewSrc.Dispose();
-                    previewSrc = null;
-                    int w, h;
-                    previewSrc = ImageUtil.Load(it.Path, 1400, out w, out h);
-                    previewSrcKey = it.Path;
-                }
-                previewView = ImageUtil.Rotate(previewSrc, it.Rotation);
-                pic.Image = previewView;
-                info.Text = string.Format("Halaman {0}  |  {1}  |  {2} x {3} px  |  rotasi {4}°",
-                    idx + 1, Path.GetFileName(it.Path), it.W, it.H, it.Rotation);
             }
             catch (Exception ex)
             {
@@ -598,99 +627,115 @@ namespace GambarKePdf
             }
         }
 
-        void AddFiles(IEnumerable<string> paths, int insertAt)
+        void RunAsync(int max, string startMsg, Func<int, string> progMsg, string errTitle,
+            Func<BackgroundWorker, object> work, Action<object> done)
         {
-            if (busy) return;
-            List<string> list = new List<string>(Expand(paths));
-            if (list.Count == 0) return;
             SetBusy(true);
             prog.Style = ProgressBarStyle.Continuous;
             prog.Minimum = 0;
-            prog.Maximum = list.Count;
+            prog.Maximum = max;
             prog.Value = 0;
-            lblStatus.Text = "Memuat file...";
+            lblStatus.Text = startMsg;
 
-            int thumbMax = tileSize * 2;
             BackgroundWorker bw = new BackgroundWorker();
             bw.WorkerReportsProgress = true;
-            bw.DoWork += delegate(object s, DoWorkEventArgs e)
-            {
-                LoadResult res = new LoadResult();
-                res.InsertAt = insertAt;
-                for (int i = 0; i < list.Count; i++)
-                {
-                    string p = list[i];
-                    try
-                    {
-                        if (PdfUtil.IsPdf(p))
-                        {
-                            PdfDocInfo doc = PdfReader.ReadInfo(p);
-                            if (doc.PageCount == 0) throw new InvalidOperationException("PDF kosong.");
-                            for (int pi = 0; pi < doc.Pages.Count; pi++)
-                            {
-                                PdfPageInfo pinfo = doc.Pages[pi];
-                                Item it = new Item();
-                                it.Path = p;
-                                it.IsPdf = true;
-                                it.PdfPageIndex = pinfo.PageIndex;
-                                it.PdfPageCount = doc.PageCount;
-                                it.WidthPt = pinfo.WidthPt;
-                                it.HeightPt = pinfo.HeightPt;
-                                res.Items.Add(it);
-                            }
-                        }
-                        else
-                        {
-                            if (!ImageUtil.IsSupported(p) && !File.Exists(p)) throw new FileNotFoundException();
-                            int ow, oh;
-                            Item it = new Item();
-                            it.Path = p;
-                            it.Thumb = ImageUtil.Load(p, thumbMax, out ow, out oh);
-                            it.W = ow; it.H = oh;
-                            res.Items.Add(it);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        res.Failed.Add(Path.GetFileName(p) + " (" + ex.Message + ")");
-                    }
-                    bw.ReportProgress(i + 1);
-                }
-                e.Result = res;
-            };
+            bw.DoWork += delegate(object s, DoWorkEventArgs e) { e.Result = work(bw); };
             bw.ProgressChanged += delegate(object s, ProgressChangedEventArgs e)
             {
                 prog.Value = Math.Min(prog.Maximum, e.ProgressPercentage);
-                lblStatus.Text = "Memuat file " + e.ProgressPercentage + " / " + list.Count + "...";
+                lblStatus.Text = progMsg(e.ProgressPercentage);
             };
             bw.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
             {
                 SetBusy(false);
                 if (e.Error != null)
                 {
-                    MessageBox.Show(this, "Gagal memuat file:\n" + e.Error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(this, errTitle + ":\n" + e.Error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
                 }
-                LoadResult res = (LoadResult)e.Result;
-                int at = res.InsertAt < 0 || res.InsertAt > items.Count ? items.Count : res.InsertAt;
-                items.InsertRange(at, res.Items);
-                List<int> sel = new List<int>();
-                for (int i = 0; i < res.Items.Count; i++) sel.Add(at + i);
-                RefreshList(sel);
-                if (res.Failed.Count > 0)
-                {
-                    StringBuilder sb = new StringBuilder("File berikut tidak dapat dibaca dan dilewati:\n\n");
-                    int shown = 0;
-                    foreach (string f in res.Failed)
-                    {
-                        if (shown++ >= 10) { sb.Append("... dan " + (res.Failed.Count - 10) + " lainnya"); break; }
-                        sb.Append("• ").Append(f).Append("\n");
-                    }
-                    sb.Append("\nFormat yang didukung: PDF, JPG, JPEG, PNG, BMP, GIF, TIFF, ICO.");
-                    MessageBox.Show(this, sb.ToString(), Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
+                done(e.Result);
             };
             bw.RunWorkerAsync();
+        }
+
+        void AddFiles(IEnumerable<string> paths, int insertAt)
+        {
+            if (busy) return;
+            List<string> list = new List<string>(Expand(paths));
+            if (list.Count == 0) return;
+
+            int thumbMax = tileSize * 2;
+            RunAsync(
+                list.Count,
+                "Memuat file...",
+                delegate(int p) { return "Memuat file " + p + " / " + list.Count + "..."; },
+                "Gagal memuat file",
+                delegate(BackgroundWorker bw)
+                {
+                    LoadResult res = new LoadResult();
+                    res.InsertAt = insertAt;
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        string p = list[i];
+                        try
+                        {
+                            if (PdfUtil.IsPdf(p))
+                            {
+                                PdfDocInfo doc = PdfReader.ReadInfo(p);
+                                if (doc.PageCount == 0) throw new InvalidOperationException("PDF kosong.");
+                                for (int pi = 0; pi < doc.Pages.Count; pi++)
+                                {
+                                    PdfPageInfo pinfo = doc.Pages[pi];
+                                    Item it = new Item();
+                                    it.Path = p;
+                                    it.IsPdf = true;
+                                    it.PdfPageIndex = pinfo.PageIndex;
+                                    it.PdfPageCount = doc.PageCount;
+                                    it.WidthPt = pinfo.WidthPt;
+                                    it.HeightPt = pinfo.HeightPt;
+                                    res.Items.Add(it);
+                                }
+                            }
+                            else
+                            {
+                                if (!ImageUtil.IsSupported(p) && !File.Exists(p)) throw new FileNotFoundException();
+                                int ow, oh;
+                                Item it = new Item();
+                                it.Path = p;
+                                it.Thumb = ImageUtil.Load(p, thumbMax, out ow, out oh);
+                                it.W = ow; it.H = oh;
+                                res.Items.Add(it);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            res.Failed.Add(Path.GetFileName(p) + " (" + ex.Message + ")");
+                        }
+                        bw.ReportProgress(i + 1);
+                    }
+                    return res;
+                },
+                delegate(object result)
+                {
+                    LoadResult res = (LoadResult)result;
+                    int at = res.InsertAt < 0 || res.InsertAt > items.Count ? items.Count : res.InsertAt;
+                    items.InsertRange(at, res.Items);
+                    List<int> sel = new List<int>();
+                    for (int i = 0; i < res.Items.Count; i++) sel.Add(at + i);
+                    RefreshList(sel);
+                    if (res.Failed.Count > 0)
+                    {
+                        StringBuilder sb = new StringBuilder("File berikut tidak dapat dibaca dan dilewati:\n\n");
+                        int shown = 0;
+                        foreach (string f in res.Failed)
+                        {
+                            if (shown++ >= 10) { sb.Append("... dan " + (res.Failed.Count - 10) + " lainnya"); break; }
+                            sb.Append("• ").Append(f).Append("\n");
+                        }
+                        sb.Append("\nFormat yang didukung: PDF, JPG, JPEG, PNG, BMP, GIF, TIFF, ICO.");
+                        MessageBox.Show(this, sb.ToString(), Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                });
         }
 
         void RotateSelected(int delta)
@@ -701,10 +746,243 @@ namespace GambarKePdf
             foreach (int i in sel)
             {
                 Item it = items[i];
-                it.Rotation = (((it.Rotation + delta) % 360) + 360) % 360;
+                it.Rotation = ImageUtil.NormRot(it.Rotation + delta);
                 if (it.Tile != null) { it.Tile.Dispose(); it.Tile = null; }
             }
             RefreshList(sel);
+        }
+
+        void CropSelected()
+        {
+            if (busy) return;
+            List<int> sel = SelectedIdx();
+            if (sel.Count == 0) return;
+
+            Item first = items[sel[0]];
+            Bitmap baseBmp = null;
+            try
+            {
+                if (first.IsPdf)
+                {
+                    double pw0 = first.WidthPt > 0 ? first.WidthPt : 595.28;
+                    double ph0 = first.HeightPt > 0 ? first.HeightPt : 841.89;
+                    using (Bitmap raw = PdfRasterizer.TryRenderPage(first.Path, first.PdfPageIndex, pw0, ph0, 900, false))
+                    {
+                        if (raw != null) baseBmp = ImageUtil.Rotate(raw, first.Rotation);
+                    }
+                }
+                else
+                {
+                    int w, h;
+                    using (Bitmap raw = ImageUtil.Load(first.Path, 900, out w, out h))
+                        baseBmp = ImageUtil.Rotate(raw, first.Rotation);
+                }
+
+                if (baseBmp == null)
+                {
+                    MessageBox.Show(this, "Tidak dapat memuat pratinjau halaman untuk crop.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                double cL = first.CropL, cT = first.CropT, cR = first.CropR, cB = first.CropB;
+                bool applyAll;
+                if (!PromptCropOptions(baseBmp, sel.Count, items.Count, ref cL, ref cT, ref cR, ref cB, out applyAll))
+                    return;
+
+                IEnumerable<int> targets = applyAll ? AllIndices() : (IEnumerable<int>)sel;
+                foreach (int i in targets)
+                {
+                    items[i].CropL = cL;
+                    items[i].CropT = cT;
+                    items[i].CropR = cR;
+                    items[i].CropB = cB;
+                    if (items[i].Tile != null) { items[i].Tile.Dispose(); items[i].Tile = null; }
+                }
+                RefreshList(sel);
+            }
+            finally
+            {
+                if (baseBmp != null) baseBmp.Dispose();
+            }
+        }
+
+        IEnumerable<int> AllIndices()
+        {
+            for (int i = 0; i < items.Count; i++) yield return i;
+        }
+
+        bool PromptCropOptions(Bitmap baseBmp, int selCount, int totalCount,
+            ref double cropL, ref double cropT, ref double cropR, ref double cropB, out bool applyAll)
+        {
+            applyAll = false;
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Potong Halaman (Crop)";
+                dlg.Font = Font;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.ClientSize = new Size(S(640), S(430));
+
+                PictureBox preview = new PictureBox();
+                preview.Location = new Point(S(14), S(14));
+                preview.Size = new Size(S(340), S(402));
+                preview.SizeMode = PictureBoxSizeMode.Zoom;
+                preview.BackColor = Color.FromArgb(235, 235, 235);
+                preview.BorderStyle = BorderStyle.FixedSingle;
+
+                int rx = S(370);
+                Label lblHint = new Label();
+                lblHint.Text = "Potong tepi halaman (% dari sisi):";
+                lblHint.Location = new Point(rx, S(16));
+                lblHint.AutoSize = true;
+
+                Func<string, int, double, NumericUpDown> makePct = delegate(string label, int y, double val)
+                {
+                    Label l = new Label();
+                    l.Text = label;
+                    l.Location = new Point(rx, y + S(3));
+                    l.AutoSize = true;
+                    dlg.Controls.Add(l);
+
+                    NumericUpDown n = new NumericUpDown();
+                    n.Location = new Point(rx + S(95), y);
+                    n.Width = S(80);
+                    n.DecimalPlaces = 1;
+                    n.Increment = 1m;
+                    n.Minimum = 0m;
+                    n.Maximum = 45m;
+                    n.Value = Math.Max(0m, Math.Min(45m, (decimal)Math.Round(val * 100.0, 1)));
+                    dlg.Controls.Add(n);
+                    return n;
+                };
+
+                NumericUpDown numL = makePct("Kiri (%):", S(46), cropL);
+                NumericUpDown numT = makePct("Atas (%):", S(78), cropT);
+                NumericUpDown numR = makePct("Kanan (%):", S(110), cropR);
+                NumericUpDown numB = makePct("Bawah (%):", S(142), cropB);
+
+                Button btnAuto = new Button();
+                btnAuto.Text = "Auto-Crop Margin Putih";
+                btnAuto.Location = new Point(rx, S(182));
+                btnAuto.Size = new Size(S(250), S(28));
+
+                Button btnReset = new Button();
+                btnReset.Text = "Reset (0%)";
+                btnReset.Location = new Point(rx, S(216));
+                btnReset.Size = new Size(S(250), S(28));
+
+                RadioButton rbSel = new RadioButton();
+                rbSel.Text = "Halaman terpilih (" + selCount + ")";
+                rbSel.Location = new Point(rx, S(262));
+                rbSel.AutoSize = true;
+                rbSel.Checked = true;
+
+                RadioButton rbAll = new RadioButton();
+                rbAll.Text = "Semua halaman (" + totalCount + ")";
+                rbAll.Location = new Point(rx, S(288));
+                rbAll.AutoSize = true;
+                rbAll.Enabled = totalCount > 1;
+
+                Button btnOk = new Button();
+                btnOk.Text = "Terapkan";
+                btnOk.Location = new Point(rx + S(82), S(384));
+                btnOk.Size = new Size(S(82), S(30));
+
+                Button btnCancel = new Button();
+                btnCancel.Text = "Batal";
+                btnCancel.DialogResult = DialogResult.Cancel;
+                btnCancel.Location = new Point(rx + S(170), S(384));
+                btnCancel.Size = new Size(S(80), S(30));
+
+                Bitmap overlayBmp = null;
+                Action redraw = delegate
+                {
+                    double l = (double)numL.Value / 100.0;
+                    double t = (double)numT.Value / 100.0;
+                    double r = (double)numR.Value / 100.0;
+                    double b = (double)numB.Value / 100.0;
+
+                    Bitmap next = new Bitmap(baseBmp);
+                    using (Graphics g = Graphics.FromImage(next))
+                    using (SolidBrush dim = new SolidBrush(Color.FromArgb(140, 20, 20, 20)))
+                    using (Pen frame = new Pen(Color.FromArgb(0, 120, 215), Math.Max(2f, baseBmp.Width / 200f)))
+                    {
+                        int x1 = (int)Math.Round(l * next.Width);
+                        int y1 = (int)Math.Round(t * next.Height);
+                        int x2 = next.Width - (int)Math.Round(r * next.Width);
+                        int y2 = next.Height - (int)Math.Round(b * next.Height);
+                        if (x2 < x1 + 4) x2 = Math.Min(next.Width, x1 + 4);
+                        if (y2 < y1 + 4) y2 = Math.Min(next.Height, y1 + 4);
+
+                        if (y1 > 0) g.FillRectangle(dim, 0, 0, next.Width, y1);
+                        if (y2 < next.Height) g.FillRectangle(dim, 0, y2, next.Width, next.Height - y2);
+                        if (x1 > 0) g.FillRectangle(dim, 0, y1, x1, y2 - y1);
+                        if (x2 < next.Width) g.FillRectangle(dim, x2, y1, next.Width - x2, y2 - y1);
+                        g.DrawRectangle(frame, x1, y1, Math.Max(1, x2 - x1 - 1), Math.Max(1, y2 - y1 - 1));
+                    }
+                    preview.Image = next;
+                    if (overlayBmp != null) overlayBmp.Dispose();
+                    overlayBmp = next;
+                };
+
+                EventHandler onChanged = delegate { redraw(); };
+                numL.ValueChanged += onChanged;
+                numT.ValueChanged += onChanged;
+                numR.ValueChanged += onChanged;
+                numB.ValueChanged += onChanged;
+
+                btnAuto.Click += delegate
+                {
+                    double l, t, r, b;
+                    ImageUtil.DetectContentBounds(baseBmp, out l, out t, out r, out b);
+                    numL.Value = Math.Max(0m, Math.Min(45m, (decimal)Math.Round(l * 100.0, 1)));
+                    numT.Value = Math.Max(0m, Math.Min(45m, (decimal)Math.Round(t * 100.0, 1)));
+                    numR.Value = Math.Max(0m, Math.Min(45m, (decimal)Math.Round(r * 100.0, 1)));
+                    numB.Value = Math.Max(0m, Math.Min(45m, (decimal)Math.Round(b * 100.0, 1)));
+                };
+
+                btnReset.Click += delegate
+                {
+                    numL.Value = 0m; numT.Value = 0m; numR.Value = 0m; numB.Value = 0m;
+                };
+
+                btnOk.Click += delegate
+                {
+                    if ((double)(numL.Value + numR.Value) >= 90.0 || (double)(numT.Value + numB.Value) >= 90.0)
+                    {
+                        MessageBox.Show(dlg, "Total potongan Kiri+Kanan atau Atas+Bawah tidak boleh melebihi 90%.",
+                            Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    dlg.DialogResult = DialogResult.OK;
+                    dlg.Close();
+                };
+
+                dlg.AcceptButton = btnOk;
+                dlg.CancelButton = btnCancel;
+                dlg.Controls.AddRange(new Control[]
+                {
+                    preview, lblHint, btnAuto, btnReset, rbSel, rbAll, btnOk, btnCancel
+                });
+                dlg.FormClosed += delegate
+                {
+                    preview.Image = null;
+                    if (overlayBmp != null) { overlayBmp.Dispose(); overlayBmp = null; }
+                };
+
+                redraw();
+                if (dlg.ShowDialog(this) != DialogResult.OK) return false;
+
+                cropL = (double)numL.Value / 100.0;
+                cropT = (double)numT.Value / 100.0;
+                cropR = (double)numR.Value / 100.0;
+                cropB = (double)numB.Value / 100.0;
+                applyAll = rbAll.Checked;
+                return true;
+            }
         }
 
         void MoveSelected(int dir)
@@ -743,22 +1021,7 @@ namespace GambarKePdf
             if (sel.Count == 0) return;
             int at = sel[sel.Count - 1] + 1;
             List<Item> copies = new List<Item>();
-            foreach (int i in sel)
-            {
-                Item src = items[i];
-                Item cp = new Item();
-                cp.Path = src.Path;
-                cp.Rotation = src.Rotation;
-                cp.IsPdf = src.IsPdf;
-                cp.PdfPageIndex = src.PdfPageIndex;
-                cp.PdfPageCount = src.PdfPageCount;
-                cp.WidthPt = src.WidthPt;
-                cp.HeightPt = src.HeightPt;
-                cp.W = src.W;
-                cp.H = src.H;
-                if (src.Thumb != null) cp.Thumb = (Bitmap)src.Thumb.Clone();
-                copies.Add(cp);
-            }
+            foreach (int i in sel) copies.Add(items[i].Clone());
             items.InsertRange(at, copies);
             List<int> newSel = new List<int>();
             for (int i = 0; i < copies.Count; i++) newSel.Add(at + i);
@@ -789,6 +1052,35 @@ namespace GambarKePdf
             RefreshList(null);
         }
 
+        static PageSpec PageSpecFromItem(Item it)
+        {
+            PageSpec ps = new PageSpec();
+            ps.Path = it.Path;
+            ps.Rotation = it.Rotation;
+            ps.IsPdf = it.IsPdf;
+            ps.PdfPageIndex = it.PdfPageIndex;
+            ps.WidthPt = it.WidthPt;
+            ps.HeightPt = it.HeightPt;
+            ps.CropLeft = it.CropL;
+            ps.CropTop = it.CropT;
+            ps.CropRight = it.CropR;
+            ps.CropBottom = it.CropB;
+            return ps;
+        }
+
+        void BuildPageSpecsAndSettings(out List<PageSpec> pages, out PdfSettings st)
+        {
+            pages = new List<PageSpec>(items.Count);
+            foreach (Item it in items) pages.Add(PageSpecFromItem(it));
+            st = new PdfSettings();
+            st.PageMode = cbPage.SelectedIndex;
+            st.MarginMm = new int[] { 0, 5, 10, 20 }[cbMargin.SelectedIndex];
+            int q = cbQuality.SelectedIndex;
+            st.JpegQuality = q == 0 ? 90 : (q == 1 ? 75 : 55);
+            st.MaxPixels = q == 0 ? 3200 : (q == 1 ? 1800 : 1200);
+            st.CompressPdf = q > 0;
+        }
+
         void SavePdf()
         {
             if (busy) return;
@@ -810,62 +1102,401 @@ namespace GambarKePdf
                 outPath = sfd.FileName;
             }
 
-            List<PageSpec> pages = new List<PageSpec>();
-            foreach (Item it in items)
+            List<PageSpec> pages;
+            PdfSettings st;
+            BuildPageSpecsAndSettings(out pages, out st);
+
+            RunAsync(
+                pages.Count,
+                "Membuat PDF...",
+                delegate(int p) { return "Membuat PDF: halaman " + p + " / " + pages.Count + "..."; },
+                "PDF gagal dibuat",
+                delegate(BackgroundWorker bw)
+                {
+                    PdfBuilder.Build(outPath, pages, st, delegate(int done) { bw.ReportProgress(done); });
+                    return null;
+                },
+                delegate
+                {
+                    string size = "";
+                    try { size = string.Format(" ({0:0.0} MB)", new FileInfo(outPath).Length / 1048576.0); } catch { }
+                    lblStatus.Text = "PDF tersimpan: " + outPath;
+                    if (MessageBox.Show(this, "PDF berhasil dibuat: " + pages.Count + " halaman" + size + ".\n\nBuka sekarang?",
+                        Text, MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                    {
+                        try { Process.Start(outPath); } catch { }
+                    }
+                });
+        }
+
+        void SplitPdf()
+        {
+            if (busy) return;
+            if (items.Count == 0)
             {
-                PageSpec ps = new PageSpec();
-                ps.Path = it.Path;
-                ps.Rotation = it.Rotation;
-                ps.IsPdf = it.IsPdf;
-                ps.PdfPageIndex = it.PdfPageIndex;
-                ps.WidthPt = it.WidthPt;
-                ps.HeightPt = it.HeightPt;
-                pages.Add(ps);
+                MessageBox.Show(this, "Tambahkan gambar atau PDF terlebih dahulu.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
             }
-            PdfSettings st = new PdfSettings();
-            st.PageMode = cbPage.SelectedIndex;
-            st.MarginMm = new int[] { 0, 5, 10, 20 }[cbMargin.SelectedIndex];
-            int q = cbQuality.SelectedIndex;
-            st.JpegQuality = q == 0 ? 90 : (q == 1 ? 75 : 55);
-            st.MaxPixels = q == 0 ? 3200 : (q == 1 ? 1800 : 1200);
-            st.CompressPdf = q > 0;
+
+            string defaultBase = "Split";
+            try
+            {
+                string n = Path.GetFileNameWithoutExtension(items[0].Path);
+                if (!string.IsNullOrEmpty(n)) defaultBase = n;
+            }
+            catch { }
+
+            List<List<int>> groups;
+            string baseName;
+            if (!PromptSplitOptions(items.Count, defaultBase, out groups, out baseName)) return;
+
+            string outDir;
+            using (FolderBrowserDialog fbd = new FolderBrowserDialog())
+            {
+                fbd.Description = "Pilih folder tujuan untuk menyimpan " + groups.Count + " file PDF hasil pisah:";
+                try { fbd.SelectedPath = Path.GetDirectoryName(items[0].Path); } catch { }
+                if (fbd.ShowDialog(this) != DialogResult.OK || string.IsNullOrEmpty(fbd.SelectedPath)) return;
+                outDir = fbd.SelectedPath;
+            }
+
+            List<PageSpec> pages;
+            PdfSettings st;
+            BuildPageSpecsAndSettings(out pages, out st);
+
+            RunAsync(
+                groups.Count,
+                "Memisah PDF...",
+                delegate(int p) { return "Memisah PDF: file " + p + " / " + groups.Count + "..."; },
+                "Gagal memisah PDF",
+                delegate(BackgroundWorker bw)
+                {
+                    return PdfSplitter.SplitToFiles(outDir, baseName, pages, groups, st,
+                        delegate(int done) { bw.ReportProgress(done); });
+                },
+                delegate(object result)
+                {
+                    List<string> created = result as List<string>;
+                    int count = created != null ? created.Count : groups.Count;
+                    lblStatus.Text = count + " file PDF tersimpan di: " + outDir;
+                    if (MessageBox.Show(this, "Berhasil memisah menjadi " + count + " file PDF di:\n" + outDir + "\n\nBuka folder tujuan?",
+                        Text, MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                    {
+                        try { Process.Start("explorer.exe", "\"" + outDir + "\""); } catch { }
+                    }
+                });
+        }
+
+        bool PromptSplitOptions(int totalPages, string defaultBase, out List<List<int>> groups, out string baseName)
+        {
+            groups = null;
+            baseName = defaultBase;
+
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Pisah PDF (" + totalPages + " halaman)";
+                dlg.Font = Font;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.ClientSize = new Size(S(410), S(245));
+
+                RadioButton rbAll = new RadioButton();
+                rbAll.Text = "Setiap halaman (1 file per halaman)";
+                rbAll.Location = new Point(S(16), S(16));
+                rbAll.AutoSize = true;
+                rbAll.Checked = true;
+
+                RadioButton rbEvery = new RadioButton();
+                rbEvery.Text = "Setiap N halaman:";
+                rbEvery.Location = new Point(S(16), S(46));
+                rbEvery.AutoSize = true;
+
+                NumericUpDown numEvery = new NumericUpDown();
+                numEvery.Location = new Point(S(165), S(44));
+                numEvery.Width = S(70);
+                numEvery.Minimum = 1;
+                numEvery.Maximum = Math.Max(1, totalPages);
+                numEvery.Value = Math.Min(2, Math.Max(1, totalPages));
+                numEvery.Enabled = false;
+
+                RadioButton rbRange = new RadioButton();
+                rbRange.Text = "Rentang kustom (contoh: 1-3, 4-5, 6):";
+                rbRange.Location = new Point(S(16), S(78));
+                rbRange.AutoSize = true;
+
+                TextBox txtRange = new TextBox();
+                txtRange.Location = new Point(S(34), S(104));
+                txtRange.Width = S(356);
+                txtRange.Text = totalPages > 1 ? ("1-" + (totalPages / 2) + ", " + ((totalPages / 2) + 1) + "-" + totalPages) : "1";
+                txtRange.Enabled = false;
+
+                Label lblBase = new Label();
+                lblBase.Text = "Nama dasar file output:";
+                lblBase.Location = new Point(S(16), S(144));
+                lblBase.AutoSize = true;
+
+                TextBox txtBase = new TextBox();
+                txtBase.Location = new Point(S(165), S(141));
+                txtBase.Width = S(225);
+                txtBase.Text = defaultBase;
+
+                Label lblNote = new Label();
+                lblNote.Text = "Output: <nama>_1.pdf, <nama>_2.pdf, ...";
+                lblNote.ForeColor = Color.FromArgb(100, 100, 100);
+                lblNote.Location = new Point(S(165), S(168));
+                lblNote.AutoSize = true;
+
+                Button btnOk = new Button();
+                btnOk.Text = "Pisah...";
+                btnOk.Location = new Point(S(224), S(202));
+                btnOk.Size = new Size(S(80), S(28));
+
+                Button btnCancel = new Button();
+                btnCancel.Text = "Batal";
+                btnCancel.DialogResult = DialogResult.Cancel;
+                btnCancel.Location = new Point(S(310), S(202));
+                btnCancel.Size = new Size(S(80), S(28));
+
+                EventHandler toggle = delegate
+                {
+                    numEvery.Enabled = rbEvery.Checked;
+                    txtRange.Enabled = rbRange.Checked;
+                };
+                rbAll.CheckedChanged += toggle;
+                rbEvery.CheckedChanged += toggle;
+                rbRange.CheckedChanged += toggle;
+
+                List<List<int>> parsed = null;
+                btnOk.Click += delegate
+                {
+                    try
+                    {
+                        if (rbAll.Checked) parsed = PdfSplitter.SplitEveryN(totalPages, 1);
+                        else if (rbEvery.Checked) parsed = PdfSplitter.SplitEveryN(totalPages, (int)numEvery.Value);
+                        else parsed = PdfSplitter.ParseRanges(txtRange.Text, totalPages);
+                        dlg.DialogResult = DialogResult.OK;
+                        dlg.Close();
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show(dlg, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                };
+
+                dlg.AcceptButton = btnOk;
+                dlg.CancelButton = btnCancel;
+                dlg.Controls.AddRange(new Control[]
+                {
+                    rbAll, rbEvery, numEvery, rbRange, txtRange,
+                    lblBase, txtBase, lblNote, btnOk, btnCancel
+                });
+
+                if (dlg.ShowDialog(this) != DialogResult.OK || parsed == null) return false;
+                groups = parsed;
+                baseName = txtBase.Text;
+                return true;
+            }
+        }
+
+        void ExportImages()
+        {
+            if (busy) return;
+            if (items.Count == 0)
+            {
+                MessageBox.Show(this, "Tambahkan gambar atau PDF terlebih dahulu.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string defaultBase = "Halaman";
+            try
+            {
+                string n = Path.GetFileNameWithoutExtension(items[0].Path);
+                if (!string.IsNullOrEmpty(n)) defaultBase = n;
+            }
+            catch { }
+
+            List<int> selIdx = SelectedIdx();
+            bool useJpg, onlySelected;
+            int dpi, jpgQuality;
+            string baseName;
+            if (!PromptExportImageOptions(items.Count, selIdx.Count, defaultBase,
+                out useJpg, out dpi, out jpgQuality, out onlySelected, out baseName)) return;
+
+            List<PageSpec> targetPages = new List<PageSpec>();
+            if (onlySelected && selIdx.Count > 0)
+            {
+                foreach (int idx in selIdx) targetPages.Add(PageSpecFromItem(items[idx]));
+            }
+            else
+            {
+                foreach (Item it in items) targetPages.Add(PageSpecFromItem(it));
+            }
+
+            string outDir;
+            using (FolderBrowserDialog fbd = new FolderBrowserDialog())
+            {
+                fbd.Description = "Pilih folder tujuan untuk menyimpan " + targetPages.Count + " file gambar:";
+                try { fbd.SelectedPath = Path.GetDirectoryName(items[0].Path); } catch { }
+                if (fbd.ShowDialog(this) != DialogResult.OK || string.IsNullOrEmpty(fbd.SelectedPath)) return;
+                outDir = fbd.SelectedPath;
+            }
 
             SetBusy(true);
             prog.Style = ProgressBarStyle.Continuous;
             prog.Minimum = 0;
-            prog.Maximum = pages.Count;
+            prog.Maximum = targetPages.Count;
             prog.Value = 0;
-            lblStatus.Text = "Membuat PDF...";
+            lblStatus.Text = "Mengekspor gambar...";
 
+            List<string> created = null;
             BackgroundWorker bw = new BackgroundWorker();
             bw.WorkerReportsProgress = true;
             bw.DoWork += delegate(object s, DoWorkEventArgs e)
             {
-                PdfBuilder.Build(outPath, pages, st, delegate(int done) { bw.ReportProgress(done); });
+                created = PdfImageExporter.ExportToFiles(outDir, baseName, targetPages, useJpg, dpi, jpgQuality,
+                    delegate(int done) { bw.ReportProgress(done); });
             };
             bw.ProgressChanged += delegate(object s, ProgressChangedEventArgs e)
             {
                 prog.Value = Math.Min(prog.Maximum, e.ProgressPercentage);
-                lblStatus.Text = "Membuat PDF: halaman " + e.ProgressPercentage + " / " + pages.Count + "...";
+                lblStatus.Text = "Mengekspor gambar: halaman " + e.ProgressPercentage + " / " + targetPages.Count + "...";
             };
             bw.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
             {
                 SetBusy(false);
                 if (e.Error != null)
                 {
-                    MessageBox.Show(this, "PDF gagal dibuat:\n" + e.Error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(this, "Gagal mengekspor gambar:\n" + e.Error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
                 }
-                string size = "";
-                try { size = string.Format(" ({0:0.0} MB)", new FileInfo(outPath).Length / 1048576.0); } catch { }
-                lblStatus.Text = "PDF tersimpan: " + outPath;
-                if (MessageBox.Show(this, "PDF berhasil dibuat: " + pages.Count + " halaman" + size + ".\n\nBuka sekarang?",
+                int count = created != null ? created.Count : targetPages.Count;
+                lblStatus.Text = count + " gambar tersimpan di: " + outDir;
+                if (MessageBox.Show(this, "Berhasil mengekspor " + count + " gambar ke:\n" + outDir + "\n\nBuka folder tujuan?",
                     Text, MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
                 {
-                    try { Process.Start(outPath); } catch { }
+                    try { Process.Start("explorer.exe", "\"" + outDir + "\""); } catch { }
                 }
             };
             bw.RunWorkerAsync();
+        }
+
+        bool PromptExportImageOptions(int totalPages, int selectedCount, string defaultBase,
+            out bool useJpg, out int dpi, out int jpgQuality, out bool onlySelected, out string baseName)
+        {
+            useJpg = false;
+            dpi = 150;
+            jpgQuality = 90;
+            onlySelected = false;
+            baseName = defaultBase;
+
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Ekspor ke Gambar (" + totalPages + " halaman)";
+                dlg.Font = Font;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.ClientSize = new Size(S(410), S(265));
+
+                Label lblFmt = new Label();
+                lblFmt.Text = "Format gambar:";
+                lblFmt.Location = new Point(S(16), S(18));
+                lblFmt.AutoSize = true;
+
+                ComboBox cbFmt = new ComboBox();
+                cbFmt.DropDownStyle = ComboBoxStyle.DropDownList;
+                cbFmt.Items.AddRange(new string[] { "PNG (tajam, lossless)", "JPG (ukuran lebih kecil)" });
+                cbFmt.SelectedIndex = 0;
+                cbFmt.Location = new Point(S(165), S(15));
+                cbFmt.Width = S(225);
+
+                Label lblDpi = new Label();
+                lblDpi.Text = "Resolusi (DPI):";
+                lblDpi.Location = new Point(S(16), S(52));
+                lblDpi.AutoSize = true;
+
+                ComboBox cbDpi = new ComboBox();
+                cbDpi.DropDownStyle = ComboBoxStyle.DropDownList;
+                cbDpi.Items.AddRange(new string[] { "72 DPI (ringan)", "150 DPI (standar)", "200 DPI (tajam)", "300 DPI (cetak)" });
+                cbDpi.SelectedIndex = 1;
+                cbDpi.Location = new Point(S(165), S(49));
+                cbDpi.Width = S(225);
+
+                Label lblQ = new Label();
+                lblQ.Text = "Kualitas JPG (1-100):";
+                lblQ.Location = new Point(S(16), S(86));
+                lblQ.AutoSize = true;
+
+                NumericUpDown numQ = new NumericUpDown();
+                numQ.Location = new Point(S(165), S(84));
+                numQ.Width = S(75);
+                numQ.Minimum = 10;
+                numQ.Maximum = 100;
+                numQ.Value = 90;
+                numQ.Enabled = false;
+
+                cbFmt.SelectedIndexChanged += delegate { numQ.Enabled = cbFmt.SelectedIndex == 1; };
+
+                RadioButton rbAll = new RadioButton();
+                rbAll.Text = "Semua halaman (" + totalPages + ")";
+                rbAll.Location = new Point(S(16), S(120));
+                rbAll.AutoSize = true;
+                rbAll.Checked = true;
+
+                RadioButton rbSel = new RadioButton();
+                rbSel.Text = "Halaman terpilih saja (" + selectedCount + ")";
+                rbSel.Location = new Point(S(190), S(120));
+                rbSel.AutoSize = true;
+                rbSel.Enabled = selectedCount > 0;
+
+                Label lblBase = new Label();
+                lblBase.Text = "Nama dasar file output:";
+                lblBase.Location = new Point(S(16), S(156));
+                lblBase.AutoSize = true;
+
+                TextBox txtBase = new TextBox();
+                txtBase.Location = new Point(S(165), S(153));
+                txtBase.Width = S(225);
+                txtBase.Text = defaultBase;
+
+                Label lblNote = new Label();
+                lblNote.Text = "Output: <nama>_1.png / .jpg, <nama>_2.png / .jpg, ...";
+                lblNote.ForeColor = Color.FromArgb(100, 100, 100);
+                lblNote.Location = new Point(S(165), S(180));
+                lblNote.AutoSize = true;
+
+                Button btnOk = new Button();
+                btnOk.Text = "Ekspor...";
+                btnOk.DialogResult = DialogResult.OK;
+                btnOk.Location = new Point(S(224), S(218));
+                btnOk.Size = new Size(S(80), S(28));
+
+                Button btnCancel = new Button();
+                btnCancel.Text = "Batal";
+                btnCancel.DialogResult = DialogResult.Cancel;
+                btnCancel.Location = new Point(S(310), S(218));
+                btnCancel.Size = new Size(S(80), S(28));
+
+                dlg.AcceptButton = btnOk;
+                dlg.CancelButton = btnCancel;
+                dlg.Controls.AddRange(new Control[]
+                {
+                    lblFmt, cbFmt, lblDpi, cbDpi, lblQ, numQ,
+                    rbAll, rbSel, lblBase, txtBase, lblNote, btnOk, btnCancel
+                });
+
+                if (dlg.ShowDialog(this) != DialogResult.OK) return false;
+                useJpg = cbFmt.SelectedIndex == 1;
+                dpi = new int[] { 72, 150, 200, 300 }[cbDpi.SelectedIndex];
+                jpgQuality = (int)numQ.Value;
+                onlySelected = rbSel.Checked;
+                baseName = txtBase.Text;
+                return true;
+            }
         }
 
         // ------------------------------------------------------------------ drag & drop, keyboard
