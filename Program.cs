@@ -73,7 +73,9 @@ namespace GambarKePdf
         PictureBox pic;
         Label info, hint;
         ToolStrip tools;
+        ToolStripButton btnPageNum;
         ComboBox cbPage, cbMargin, cbQuality;
+        PageNumberSettings pageNumbers = new PageNumberSettings();
         Button btnSave;
         Panel bottom;
         StatusStrip status;
@@ -268,6 +270,8 @@ namespace GambarKePdf
             tools.Items.Add(new ToolStripSeparator());
             tools.Items.Add(MakeButton("Pisah PDF...", "Pisah daftar halaman menjadi beberapa file PDF terpisah", delegate { SplitPdf(); }));
             tools.Items.Add(MakeButton("Ekspor Gambar...", "Ekspor halaman menjadi file gambar PNG atau JPG", delegate { ExportImages(); }));
+            btnPageNum = MakeButton("No. Halaman...", "Atur penomoran halaman saat menyimpan PDF", delegate { ConfigurePageNumbers(); });
+            tools.Items.Add(btnPageNum);
 
             // ---- status
             status = new StatusStrip();
@@ -337,11 +341,13 @@ namespace GambarKePdf
             }
             bool has = items.Count > 0;
             bool sel = lv.SelectedIndices.Count > 0;
+            if (btnPageNum != null)
+                btnPageNum.Text = pageNumbers.Enabled ? "No. Halaman (Aktif)..." : "No. Halaman...";
             foreach (ToolStripItem t in tools.Items)
             {
                 ToolStripButton b = t as ToolStripButton;
                 if (b == null || b.Text == "Tambah File") continue;
-                b.Enabled = (b.Text == "Kosongkan" || b.Text == "Pisah PDF..." || b.Text == "Ekspor Gambar...") ? has : sel;
+                b.Enabled = (b.Text == "Kosongkan" || b.Text == "Pisah PDF..." || b.Text == "Ekspor Gambar..." || b == btnPageNum) ? has : sel;
             }
             btnSave.Enabled = has;
             btnSave.BackColor = has ? Color.FromArgb(0, 103, 192) : Color.FromArgb(160, 175, 190);
@@ -1079,6 +1085,155 @@ namespace GambarKePdf
             st.JpegQuality = q == 0 ? 90 : (q == 1 ? 75 : 55);
             st.MaxPixels = q == 0 ? 3200 : (q == 1 ? 1800 : 1200);
             st.CompressPdf = q > 0;
+            st.PageNumbers = pageNumbers.Enabled ? pageNumbers : null;
+        }
+
+        void ConfigurePageNumbers()
+        {
+            if (busy) return;
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Nomor Halaman PDF";
+                dlg.Font = Font;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.ClientSize = new Size(S(410), S(320));
+
+                CheckBox chkEnable = new CheckBox();
+                chkEnable.Text = "Tambahkan nomor halaman saat menyimpan PDF";
+                chkEnable.Location = new Point(S(16), S(16));
+                chkEnable.AutoSize = true;
+                chkEnable.Checked = pageNumbers.Enabled;
+
+                Func<string, int, Label> addLbl = delegate(string txt, int y)
+                {
+                    Label l = new Label();
+                    l.Text = txt;
+                    l.Location = new Point(S(16), y + S(3));
+                    l.AutoSize = true;
+                    dlg.Controls.Add(l);
+                    return l;
+                };
+
+                addLbl("Posisi:", S(50));
+                ComboBox cbPos = new ComboBox();
+                cbPos.DropDownStyle = ComboBoxStyle.DropDownList;
+                cbPos.Items.AddRange(new string[] {
+                    "Kiri Atas", "Tengah Atas", "Kanan Atas",
+                    "Tengah Kiri", "Tengah Halaman", "Tengah Kanan",
+                    "Kiri Bawah", "Tengah Bawah", "Kanan Bawah"
+                });
+                cbPos.SelectedIndex = Math.Max(0, Math.Min(8, pageNumbers.Position - 1));
+                cbPos.Location = new Point(S(145), S(47));
+                cbPos.Width = S(245);
+
+                addLbl("Format teks:", S(84));
+                ComboBox cbFmt = new ComboBox();
+                cbFmt.DropDownStyle = ComboBoxStyle.DropDown;
+                cbFmt.Items.AddRange(new string[] { "{n}", "Hal. {n}", "{n} / {total}", "Halaman {n} dari {total}" });
+                cbFmt.Text = string.IsNullOrEmpty(pageNumbers.Format) ? "{n}" : pageNumbers.Format;
+                cbFmt.Location = new Point(S(145), S(81));
+                cbFmt.Width = S(245);
+
+                addLbl("Mulai nomor:", S(118));
+                NumericUpDown numStart = new NumericUpDown();
+                numStart.Location = new Point(S(145), S(116));
+                numStart.Width = S(85);
+                numStart.Minimum = 1;
+                numStart.Maximum = 9999;
+                numStart.Value = Math.Max(1, Math.Min(9999, pageNumbers.StartNumber));
+
+                addLbl("Font & Ukuran:", S(152));
+                ComboBox cbFont = new ComboBox();
+                cbFont.DropDownStyle = ComboBoxStyle.DropDownList;
+                cbFont.Items.AddRange(new string[] { "Helvetica", "Times-Roman", "Courier" });
+                cbFont.SelectedIndex = Math.Max(0, Math.Min(2, pageNumbers.FontKind));
+                cbFont.Location = new Point(S(145), S(149));
+                cbFont.Width = S(160);
+
+                NumericUpDown numSize = new NumericUpDown();
+                numSize.Location = new Point(S(312), S(149));
+                numSize.Width = S(78);
+                numSize.Minimum = 6;
+                numSize.Maximum = 72;
+                numSize.Value = Math.Max(6, Math.Min(72, (decimal)pageNumbers.FontSize));
+
+                addLbl("Margin tepi:", S(186));
+                ComboBox cbMgn = new ComboBox();
+                cbMgn.DropDownStyle = ComboBoxStyle.DropDownList;
+                cbMgn.Items.AddRange(new string[] { "Kecil", "Sedang", "Besar" });
+                cbMgn.SelectedIndex = pageNumbers.MarginFactor <= 0.025 ? 0 : (pageNumbers.MarginFactor >= 0.045 ? 2 : 1);
+                cbMgn.Location = new Point(S(145), S(183));
+                cbMgn.Width = S(120);
+
+                addLbl("Warna teks:", S(220));
+                Color pickedColor = pageNumbers.TextColor;
+                Button btnColor = new Button();
+                btnColor.Text = "Pilih Warna...";
+                btnColor.Location = new Point(S(145), S(217));
+                btnColor.Size = new Size(S(110), S(26));
+                Panel pnlColor = new Panel();
+                pnlColor.Location = new Point(S(262), S(218));
+                pnlColor.Size = new Size(S(24), S(24));
+                pnlColor.BorderStyle = BorderStyle.FixedSingle;
+                pnlColor.BackColor = pickedColor;
+                btnColor.Click += delegate
+                {
+                    using (ColorDialog cd = new ColorDialog())
+                    {
+                        cd.Color = pickedColor;
+                        if (cd.ShowDialog(dlg) == DialogResult.OK)
+                        {
+                            pickedColor = cd.Color;
+                            pnlColor.BackColor = pickedColor;
+                        }
+                    }
+                };
+
+                Button btnOk = new Button();
+                btnOk.Text = "Simpan";
+                btnOk.DialogResult = DialogResult.OK;
+                btnOk.Location = new Point(S(224), S(274));
+                btnOk.Size = new Size(S(80), S(28));
+
+                Button btnCancel = new Button();
+                btnCancel.Text = "Batal";
+                btnCancel.DialogResult = DialogResult.Cancel;
+                btnCancel.Location = new Point(S(310), S(274));
+                btnCancel.Size = new Size(S(80), S(28));
+
+                Action syncEnabled = delegate
+                {
+                    bool on = chkEnable.Checked;
+                    cbPos.Enabled = on; cbFmt.Enabled = on; numStart.Enabled = on;
+                    cbFont.Enabled = on; numSize.Enabled = on; cbMgn.Enabled = on;
+                    btnColor.Enabled = on;
+                };
+                chkEnable.CheckedChanged += delegate { syncEnabled(); };
+                syncEnabled();
+
+                dlg.AcceptButton = btnOk;
+                dlg.CancelButton = btnCancel;
+                dlg.Controls.AddRange(new Control[]
+                {
+                    chkEnable, cbPos, cbFmt, numStart, cbFont, numSize, cbMgn,
+                    btnColor, pnlColor, btnOk, btnCancel
+                });
+
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                pageNumbers.Enabled = chkEnable.Checked;
+                pageNumbers.Position = cbPos.SelectedIndex + 1;
+                pageNumbers.Format = string.IsNullOrWhiteSpace(cbFmt.Text) ? "{n}" : cbFmt.Text;
+                pageNumbers.StartNumber = (int)numStart.Value;
+                pageNumbers.FontKind = cbFont.SelectedIndex;
+                pageNumbers.FontSize = (double)numSize.Value;
+                pageNumbers.MarginFactor = new double[] { 0.02, 0.035, 0.05 }[cbMgn.SelectedIndex];
+                pageNumbers.TextColor = pickedColor;
+                UpdateState();
+            }
         }
 
         void SavePdf()

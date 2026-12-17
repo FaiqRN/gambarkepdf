@@ -39,6 +39,18 @@ namespace GambarKePdf
         public List<PdfPageInfo> Pages = new List<PdfPageInfo>();
     }
 
+    public class PageNumberSettings
+    {
+        public bool Enabled;
+        public int Position = 8;        // 1..9 (1=kiri atas .. 8=tengah bawah .. 9=kanan bawah)
+        public int StartNumber = 1;
+        public string Format = "{n}";   // mendukung {n} dan {total}
+        public double FontSize = 11.0;
+        public double MarginFactor = 0.035; // 0.02=kecil, 0.035=sedang, 0.05=besar
+        public int FontKind;            // 0=Helvetica, 1=Times-Roman, 2=Courier
+        public Color TextColor = Color.Black;
+    }
+
     public class PdfSettings
     {
         public int PageMode;    // 0 = A4, 1 = Letter, 2 = sesuai ukuran gambar
@@ -46,6 +58,7 @@ namespace GambarKePdf
         public int JpegQuality; // 1..100
         public int MaxPixels;   // sisi terpanjang maksimum (px)
         public bool CompressPdf; // true = rasterisasi & kompres halaman PDF sesuai kualitas
+        public PageNumberSettings PageNumbers;
     }
 
     public static class ImageUtil
@@ -404,6 +417,13 @@ namespace GambarKePdf
             int mapped = remapRef != null ? remapRef(ObjNum) : ObjNum;
             PdfIO.W(s, mapped + " 0 R");
         }
+    }
+
+    sealed class PdfRawRef : PdfVal
+    {
+        public readonly int ObjNum;
+        public PdfRawRef(int objNum) { ObjNum = objNum; }
+        public override void WriteTo(Stream s, Func<int, int> remapRef) { PdfIO.W(s, ObjNum + " 0 R"); }
     }
 
     sealed class PdfArray : PdfVal
@@ -1113,10 +1133,11 @@ namespace GambarKePdf
 
         public int CopyPageTo(int pageIndex, int userRotation, Stream outStream, List<long> offs, Dictionary<int, int> objMap)
         {
-            return CopyPageTo(pageIndex, userRotation, 0, 0, 0, 0, outStream, offs, objMap);
+            return CopyPageTo(pageIndex, userRotation, 0, 0, 0, 0, 0, null, null, outStream, offs, objMap);
         }
 
         public int CopyPageTo(int pageIndex, int userRotation, double cropL, double cropT, double cropR, double cropB,
+            int pnFontId, string pnText, PageNumberSettings pnSettings,
             Stream outStream, List<long> offs, Dictionary<int, int> objMap)
         {
             PageNode pn = pages[pageIndex];
@@ -1136,34 +1157,67 @@ namespace GambarKePdf
             if (totalRot != 0) newPage.Set("Rotate", new PdfInt(totalRot));
             else newPage.Remove("Rotate");
 
+            double bx1 = 0, by1 = 0, bx2 = 595.28, by2 = 841.89;
+            PdfArray box = Resolve(newPage.Get("CropBox") ?? newPage.Get("MediaBox")) as PdfArray;
+            if (box != null && box.Items.Count >= 4)
+            {
+                bx1 = AsDouble(Resolve(box.Items[0]));
+                by1 = AsDouble(Resolve(box.Items[1]));
+                bx2 = AsDouble(Resolve(box.Items[2]));
+                by2 = AsDouble(Resolve(box.Items[3]));
+                if (bx2 < bx1) { double t = bx1; bx1 = bx2; bx2 = t; }
+                if (by2 < by1) { double t = by1; by1 = by2; by2 = t; }
+            }
+
             if (cropL > 0 || cropT > 0 || cropR > 0 || cropB > 0)
             {
-                PdfArray box = Resolve(newPage.Get("CropBox") ?? newPage.Get("MediaBox")) as PdfArray;
-                double x1 = 0, y1 = 0, x2 = 595.28, y2 = 841.89;
-                if (box != null && box.Items.Count >= 4)
-                {
-                    x1 = AsDouble(Resolve(box.Items[0]));
-                    y1 = AsDouble(Resolve(box.Items[1]));
-                    x2 = AsDouble(Resolve(box.Items[2]));
-                    y2 = AsDouble(Resolve(box.Items[3]));
-                    if (x2 < x1) { double t = x1; x1 = x2; x2 = t; }
-                    if (y2 < y1) { double t = y1; y1 = y2; y2 = t; }
-                }
-
                 // Petakan margin visual (L, T, R, B) ke koordinat PDF mentah (origin kiri-bawah) sesuai totalRot
                 double rL = cropL, rB = cropB, rR = cropR, rT = cropT;
                 if (totalRot == 90) { rB = cropL; rL = cropT; rT = cropR; rR = cropB; }
                 else if (totalRot == 180) { rR = cropL; rT = cropB; rL = cropR; rB = cropT; }
                 else if (totalRot == 270) { rT = cropL; rR = cropT; rB = cropR; rL = cropB; }
 
-                double w = x2 - x1, h = y2 - y1;
+                double w = bx2 - bx1, h = by2 - by1;
+                bx1 = bx1 + rL * w;
+                by1 = by1 + rB * h;
+                bx2 = bx2 - rR * w;
+                by2 = by2 - rT * h;
                 PdfArray croppedBox = new PdfArray();
-                croppedBox.Items.Add(new PdfReal(x1 + rL * w));
-                croppedBox.Items.Add(new PdfReal(y1 + rB * h));
-                croppedBox.Items.Add(new PdfReal(x2 - rR * w));
-                croppedBox.Items.Add(new PdfReal(y2 - rT * h));
+                croppedBox.Items.Add(new PdfReal(bx1));
+                croppedBox.Items.Add(new PdfReal(by1));
+                croppedBox.Items.Add(new PdfReal(bx2));
+                croppedBox.Items.Add(new PdfReal(by2));
                 newPage.Set("MediaBox", croppedBox);
                 newPage.Set("CropBox", croppedBox);
+            }
+
+            if (pnFontId > 0 && !string.IsNullOrEmpty(pnText) && pnSettings != null)
+            {
+                PdfDict resDict = CloneDictShallow(Resolve(newPage.Get("Resources")) as PdfDict);
+                PdfDict fontDict = CloneDictShallow(Resolve(resDict.Get("Font")) as PdfDict);
+                fontDict.Set("GkpPn", new PdfRawRef(pnFontId));
+                resDict.Set("Font", fontDict);
+                newPage.Set("Resources", resDict);
+
+                string overlay = PdfBuilder.BuildPageNumberStream(bx1, by1, bx2, by2, totalRot, pnText, pnSettings);
+                int pnContentId = offs.Count;
+                offs.Add(0);
+                offs[pnContentId] = outStream.Position;
+                PdfIO.W(outStream, pnContentId + " 0 obj\n<< /Length " + overlay.Length + " >>\nstream\n" + overlay + "endstream\nendobj\n");
+
+                PdfVal existingContents = newPage.Get("Contents");
+                PdfArray newContents = new PdfArray();
+                if (existingContents is PdfArray)
+                {
+                    PdfArray arr = (PdfArray)existingContents;
+                    for (int i = 0; i < arr.Items.Count; i++) newContents.Items.Add(arr.Items[i]);
+                }
+                else if (existingContents != null)
+                {
+                    newContents.Items.Add(existingContents);
+                }
+                newContents.Items.Add(new PdfRawRef(pnContentId));
+                newPage.Set("Contents", newContents);
             }
 
             int newPageId = offs.Count;
@@ -1180,6 +1234,14 @@ namespace GambarKePdf
                 WriteObj(outStream, offs, objMap[oldId], val, objMap);
             }
             return newPageId;
+        }
+
+        static PdfDict CloneDictShallow(PdfDict src)
+        {
+            PdfDict d = new PdfDict();
+            if (src != null)
+                for (int i = 0; i < src.Entries.Count; i++) d.Entries.Add(src.Entries[i]);
+            return d;
         }
 
         static void WriteObj(Stream s, List<long> offs, int id, PdfVal val, Dictionary<int, int> objMap)
@@ -1244,18 +1306,70 @@ namespace GambarKePdf
 
         static string N(double v) { return v.ToString("0.####", Inv); }
 
+        static string EscapePdfText(string s)
+        {
+            StringBuilder sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\\' || c == '(' || c == ')') sb.Append('\\').Append(c);
+                else if (c >= 32 && c <= 255) sb.Append(c);
+                else sb.Append('?');
+            }
+            return sb.ToString();
+        }
+
+        internal static string BuildPageNumberStream(double bx1, double by1, double bx2, double by2,
+            int totalRot, string text, PageNumberSettings pn)
+        {
+            double bw = Math.Max(1.0, bx2 - bx1), bh = Math.Max(1.0, by2 - by1);
+            double visW = (totalRot == 90 || totalRot == 270) ? bh : bw;
+            double visH = (totalRot == 90 || totalRot == 270) ? bw : bh;
+
+            double fontSize = Math.Max(6.0, Math.Min(72.0, pn.FontSize));
+            double charFactor = pn.FontKind == 2 ? 0.60 : 0.52;
+            double textWidth = text.Length * fontSize * charFactor;
+            double ascent = fontSize * 0.72, descent = -fontSize * 0.20;
+
+            int pos = Math.Max(1, Math.Min(9, pn.Position));
+            int col = ((pos - 1) % 3) + 1;
+            int row = ((pos - 1) / 3) + 1;
+            double mf = Math.Max(0.005, Math.Min(0.25, pn.MarginFactor));
+
+            double leftX = mf * visW, midX = visW / 2.0, rightX = visW - mf * visW;
+            double botY = mf * visH, midY = visH / 2.0, topY = visH - mf * visH;
+
+            double x = col == 1 ? leftX : (col == 2 ? midX - textWidth / 2.0 : rightX - textWidth);
+            double y = row == 1 ? (topY - ascent) : (row == 2 ? (midY - (ascent + descent) / 2.0) : botY);
+
+            double ox = bx1 + x, oy = by1 + y;
+            string tm = "1 0 0 1";
+            if (totalRot == 90) { ox = bx2 - y; oy = by1 + x; tm = "0 1 -1 0"; }
+            else if (totalRot == 180) { ox = bx2 - x; oy = by2 - y; tm = "-1 0 0 -1"; }
+            else if (totalRot == 270) { ox = bx1 + y; oy = by2 - x; tm = "0 -1 1 0"; }
+
+            double r = pn.TextColor.R / 255.0, g = pn.TextColor.G / 255.0, b = pn.TextColor.B / 255.0;
+            return "q\nBT\n/GkpPn " + N(fontSize) + " Tf\n" + N(r) + " " + N(g) + " " + N(b) + " rg\n" +
+                   tm + " " + N(ox) + " " + N(oy) + " Tm\n(" + EscapePdfText(text) + ") Tj\nET\nQ\n";
+        }
+
         static int WriteJpegPage(FileStream fs, List<long> offs, byte[] jpg, int pw, int ph,
-            double pageW, double pageH, double x, double y, double dw, double dh)
+            double pageW, double pageH, double x, double y, double dw, double dh,
+            int pnFontId, string pnText, PageNumberSettings pn)
         {
             int pageId = offs.Count; offs.Add(0);
             int contentId = offs.Count; offs.Add(0);
             int imageId = offs.Count; offs.Add(0);
 
+            string fontRes = pnFontId > 0 ? " /Font << /GkpPn " + pnFontId + " 0 R >>" : "";
             offs[pageId] = fs.Position;
             PdfIO.W(fs, pageId + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + N(pageW) + " " + N(pageH) +
-                  "] /Resources << /XObject << /Im0 " + imageId + " 0 R >> >> /Contents " + contentId + " 0 R >>\nendobj\n");
+                  "] /Resources << /XObject << /Im0 " + imageId + " 0 R >>" + fontRes + " >> /Contents " + contentId + " 0 R >>\nendobj\n");
 
             string content = "q " + N(dw) + " 0 0 " + N(dh) + " " + N(x) + " " + N(y) + " cm /Im0 Do Q\n";
+            if (pnFontId > 0 && !string.IsNullOrEmpty(pnText) && pn != null)
+                content += BuildPageNumberStream(0, 0, pageW, pageH, 0, pnText, pn);
+
             offs[contentId] = fs.Position;
             PdfIO.W(fs, contentId + " 0 obj\n<< /Length " + content.Length + " >>\nstream\n" + content + "endstream\nendobj\n");
 
@@ -1297,9 +1411,27 @@ namespace GambarKePdf
                     offs[1] = fs.Position;
                     PdfIO.W(fs, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
 
+                    PageNumberSettings pn = st.PageNumbers != null && st.PageNumbers.Enabled ? st.PageNumbers : null;
+                    int pnFontId = 0;
+                    if (pn != null)
+                    {
+                        pnFontId = offs.Count;
+                        offs.Add(0);
+                        offs[pnFontId] = fs.Position;
+                        string baseFont = pn.FontKind == 1 ? "Times-Roman" : (pn.FontKind == 2 ? "Courier" : "Helvetica");
+                        PdfIO.W(fs, pnFontId + " 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /" + baseFont + " /Encoding /WinAnsiEncoding >>\nendobj\n");
+                    }
+
                     for (int i = 0; i < n; i++)
                     {
                         PageSpec spec = pages[i];
+                        string pnText = null;
+                        if (pn != null)
+                        {
+                            string fmt = string.IsNullOrEmpty(pn.Format) ? "{n}" : pn.Format;
+                            pnText = fmt.Replace("{n}", (pn.StartNumber + i).ToString(Inv))
+                                        .Replace("{total}", n.ToString(Inv));
+                        }
                         if (spec.IsPdf)
                         {
                             int pid = -1;
@@ -1318,7 +1450,7 @@ namespace GambarKePdf
                                             if (spec.Rotation == 90 || spec.Rotation == 270) { double t = pageW; pageW = pageH; pageH = t; }
                                             pageW = Math.Max(1.0, pageW * (1.0 - spec.CropLeft - spec.CropRight));
                                             pageH = Math.Max(1.0, pageH * (1.0 - spec.CropTop - spec.CropBottom));
-                                            pid = WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, 0, 0, pageW, pageH);
+                                            pid = WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, 0, 0, pageW, pageH, pnFontId, pnText, pn);
                                         }
                                     }
                                 }
@@ -1333,7 +1465,7 @@ namespace GambarKePdf
                                     pdfCache[spec.Path] = reader;
                                     pdfObjMaps[spec.Path] = new Dictionary<int, int>();
                                 }
-                                pid = reader.CopyPageTo(spec.PdfPageIndex, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, fs, offs, pdfObjMaps[spec.Path]);
+                                pid = reader.CopyPageTo(spec.PdfPageIndex, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, pnFontId, pnText, pn, fs, offs, pdfObjMaps[spec.Path]);
                             }
                             pageIds.Add(pid);
                         }
@@ -1364,7 +1496,7 @@ namespace GambarKePdf
                                 x = (bw - dw) / 2; y = (bh - dh) / 2;
                             }
 
-                            pageIds.Add(WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, x, y, dw, dh));
+                            pageIds.Add(WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, x, y, dw, dh, pnFontId, pnText, pn));
                         }
 
                         if (progress != null) progress(i + 1);
