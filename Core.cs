@@ -51,6 +51,22 @@ namespace GambarKePdf
         public Color TextColor = Color.Black;
     }
 
+    public class WatermarkSettings
+    {
+        public bool Enabled;
+        public bool IsImage;
+        public string Text = "RAHASIA";
+        public string ImagePath;
+        public double FontSize = 48.0;
+        public double ImageScale = 0.35; // fraksi lebar halaman (0.05..1.0)
+        public double Rotation = 45.0;   // derajat berlawanan jarum jam
+        public double Opacity = 0.30;    // 0.05..1.0
+        public bool Tiled;
+        public int Spacer = 80;          // jarak antar tile (pt)
+        public int FontKind;             // 0=Helvetica, 1=Times-Roman, 2=Courier
+        public Color TextColor = Color.Gray;
+    }
+
     public class PdfSettings
     {
         public int PageMode;    // 0 = A4, 1 = Letter, 2 = sesuai ukuran gambar
@@ -59,6 +75,7 @@ namespace GambarKePdf
         public int MaxPixels;   // sisi terpanjang maksimum (px)
         public bool CompressPdf; // true = rasterisasi & kompres halaman PDF sesuai kualitas
         public PageNumberSettings PageNumbers;
+        public WatermarkSettings Watermark;
     }
 
     public static class ImageUtil
@@ -1133,11 +1150,11 @@ namespace GambarKePdf
 
         public int CopyPageTo(int pageIndex, int userRotation, Stream outStream, List<long> offs, Dictionary<int, int> objMap)
         {
-            return CopyPageTo(pageIndex, userRotation, 0, 0, 0, 0, 0, null, null, outStream, offs, objMap);
+            return CopyPageTo(pageIndex, userRotation, 0, 0, 0, 0, null, null, outStream, offs, objMap);
         }
 
-        public int CopyPageTo(int pageIndex, int userRotation, double cropL, double cropT, double cropR, double cropB,
-            int pnFontId, string pnText, PageNumberSettings pnSettings,
+        internal int CopyPageTo(int pageIndex, int userRotation, double cropL, double cropT, double cropR, double cropB,
+            PdfBuilder.PageOverlayContext overlay, string pnText,
             Stream outStream, List<long> offs, Dictionary<int, int> objMap)
         {
             PageNode pn = pages[pageIndex];
@@ -1191,19 +1208,46 @@ namespace GambarKePdf
                 newPage.Set("CropBox", croppedBox);
             }
 
-            if (pnFontId > 0 && !string.IsNullOrEmpty(pnText) && pnSettings != null)
+            bool hasPn = overlay != null && overlay.PnFontId > 0 && !string.IsNullOrEmpty(pnText) && overlay.Pn != null;
+            bool hasWm = overlay != null && overlay.WmGsId > 0 && overlay.Wm != null;
+            if (hasPn || hasWm)
             {
                 PdfDict resDict = CloneDictShallow(Resolve(newPage.Get("Resources")) as PdfDict);
-                PdfDict fontDict = CloneDictShallow(Resolve(resDict.Get("Font")) as PdfDict);
-                fontDict.Set("GkpPn", new PdfRawRef(pnFontId));
-                resDict.Set("Font", fontDict);
+                if (hasPn)
+                {
+                    PdfDict fontDict = CloneDictShallow(Resolve(resDict.Get("Font")) as PdfDict);
+                    fontDict.Set("GkpPn", new PdfRawRef(overlay.PnFontId));
+                    resDict.Set("Font", fontDict);
+                }
+                if (hasWm)
+                {
+                    PdfDict gsDict = CloneDictShallow(Resolve(resDict.Get("ExtGState")) as PdfDict);
+                    gsDict.Set("GkpWmGs", new PdfRawRef(overlay.WmGsId));
+                    resDict.Set("ExtGState", gsDict);
+                    if (overlay.WmFontId > 0)
+                    {
+                        PdfDict fontDict = CloneDictShallow(Resolve(resDict.Get("Font")) as PdfDict);
+                        fontDict.Set("GkpWmF", new PdfRawRef(overlay.WmFontId));
+                        resDict.Set("Font", fontDict);
+                    }
+                    if (overlay.WmImgId > 0)
+                    {
+                        PdfDict xobjDict = CloneDictShallow(Resolve(resDict.Get("XObject")) as PdfDict);
+                        xobjDict.Set("GkpWmImg", new PdfRawRef(overlay.WmImgId));
+                        resDict.Set("XObject", xobjDict);
+                    }
+                }
                 newPage.Set("Resources", resDict);
 
-                string overlay = PdfBuilder.BuildPageNumberStream(bx1, by1, bx2, by2, totalRot, pnText, pnSettings);
-                int pnContentId = offs.Count;
+                StringBuilder ov = new StringBuilder();
+                if (hasWm) ov.Append(PdfBuilder.BuildWatermarkStream(bx1, by1, bx2, by2, totalRot, overlay));
+                if (hasPn) ov.Append(PdfBuilder.BuildPageNumberStream(bx1, by1, bx2, by2, totalRot, pnText, overlay.Pn));
+                string ovStr = ov.ToString();
+
+                int ovContentId = offs.Count;
                 offs.Add(0);
-                offs[pnContentId] = outStream.Position;
-                PdfIO.W(outStream, pnContentId + " 0 obj\n<< /Length " + overlay.Length + " >>\nstream\n" + overlay + "endstream\nendobj\n");
+                offs[ovContentId] = outStream.Position;
+                PdfIO.W(outStream, ovContentId + " 0 obj\n<< /Length " + ovStr.Length + " >>\nstream\n" + ovStr + "endstream\nendobj\n");
 
                 PdfVal existingContents = newPage.Get("Contents");
                 PdfArray newContents = new PdfArray();
@@ -1216,7 +1260,7 @@ namespace GambarKePdf
                 {
                     newContents.Items.Add(existingContents);
                 }
-                newContents.Items.Add(new PdfRawRef(pnContentId));
+                newContents.Items.Add(new PdfRawRef(ovContentId));
                 newPage.Set("Contents", newContents);
             }
 
@@ -1353,22 +1397,138 @@ namespace GambarKePdf
                    tm + " " + N(ox) + " " + N(oy) + " Tm\n(" + EscapePdfText(text) + ") Tj\nET\nQ\n";
         }
 
+        internal sealed class PageOverlayContext
+        {
+            public PageNumberSettings Pn;
+            public int PnFontId;
+            public WatermarkSettings Wm;
+            public int WmGsId;
+            public int WmFontId;
+            public int WmImgId;
+            public int WmImgW;
+            public int WmImgH;
+        }
+
+        internal static string BuildWatermarkStream(double bx1, double by1, double bx2, double by2,
+            int totalRot, PageOverlayContext ov)
+        {
+            WatermarkSettings wm = ov.Wm;
+            double bw = Math.Max(1.0, bx2 - bx1), bh = Math.Max(1.0, by2 - by1);
+            double visW = (totalRot == 90 || totalRot == 270) ? bh : bw;
+            double visH = (totalRot == 90 || totalRot == 270) ? bw : bh;
+
+            string visCm = "1 0 0 1 " + N(bx1) + " " + N(by1);
+            if (totalRot == 90) visCm = "0 1 -1 0 " + N(bx2) + " " + N(by1);
+            else if (totalRot == 180) visCm = "-1 0 0 -1 " + N(bx2) + " " + N(by2);
+            else if (totalRot == 270) visCm = "0 -1 1 0 " + N(bx1) + " " + N(by2);
+
+            double rad = wm.Rotation * Math.PI / 180.0;
+            double cos = Math.Cos(rad), sin = Math.Sin(rad);
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("q\n").Append(visCm).Append(" cm\n/GkpWmGs gs\n");
+
+            if (wm.IsImage && ov.WmImgId > 0 && ov.WmImgW > 0 && ov.WmImgH > 0)
+            {
+                double dw = Math.Max(10.0, visW * Math.Max(0.05, Math.Min(1.0, wm.ImageScale)));
+                double dh = dw * ov.WmImgH / ov.WmImgW;
+                double rotW = Math.Abs(dw * cos) + Math.Abs(dh * sin);
+                double rotH = Math.Abs(dw * sin) + Math.Abs(dh * cos);
+
+                if (wm.Tiled)
+                {
+                    double stepX = Math.Max(20.0, rotW + Math.Max(10, wm.Spacer));
+                    double stepY = Math.Max(20.0, rotH + Math.Max(10, wm.Spacer));
+                    int cols = Math.Min(60, (int)Math.Ceiling(visW / stepX) + 1);
+                    int rows = Math.Min(60, (int)Math.Ceiling(visH / stepY) + 1);
+                    for (int r = 0; r < rows; r++)
+                        for (int c = 0; c < cols; c++)
+                            AppendImageAt(sb, c * stepX + stepX * 0.5, r * stepY + stepY * 0.5, dw, dh, cos, sin);
+                }
+                else
+                {
+                    AppendImageAt(sb, visW / 2.0, visH / 2.0, dw, dh, cos, sin);
+                }
+            }
+            else if (!wm.IsImage && ov.WmFontId > 0 && !string.IsNullOrWhiteSpace(wm.Text))
+            {
+                string txt = wm.Text.Trim();
+                double fontSize = Math.Max(8.0, Math.Min(200.0, wm.FontSize));
+                double charFactor = wm.FontKind == 2 ? 0.60 : 0.52;
+                double tw = txt.Length * fontSize * charFactor;
+                double th = fontSize;
+                double cr = wm.TextColor.R / 255.0, cg = wm.TextColor.G / 255.0, cb = wm.TextColor.B / 255.0;
+                string escaped = EscapePdfText(txt);
+
+                sb.Append(N(cr)).Append(' ').Append(N(cg)).Append(' ').Append(N(cb)).Append(" rg\n");
+                double rotW = Math.Abs(tw * cos) + Math.Abs(th * sin);
+                double rotH = Math.Abs(tw * sin) + Math.Abs(th * cos);
+
+                if (wm.Tiled)
+                {
+                    double stepX = Math.Max(30.0, rotW + Math.Max(10, wm.Spacer));
+                    double stepY = Math.Max(30.0, rotH + Math.Max(10, wm.Spacer));
+                    int cols = Math.Min(60, (int)Math.Ceiling(visW / stepX) + 1);
+                    int rows = Math.Min(60, (int)Math.Ceiling(visH / stepY) + 1);
+                    for (int r = 0; r < rows; r++)
+                        for (int c = 0; c < cols; c++)
+                            AppendTextAt(sb, c * stepX + stepX * 0.5, r * stepY + stepY * 0.5, tw, fontSize, cos, sin, escaped);
+                }
+                else
+                {
+                    AppendTextAt(sb, visW / 2.0, visH / 2.0, tw, fontSize, cos, sin, escaped);
+                }
+            }
+
+            sb.Append("Q\n");
+            return sb.ToString();
+        }
+
+        static void AppendTextAt(StringBuilder sb, double cx, double cy, double tw, double fontSize,
+            double cos, double sin, string escapedText)
+        {
+            double lx = -tw / 2.0, ly = -fontSize * 0.35;
+            double ox = cx + lx * cos - ly * sin;
+            double oy = cy + lx * sin + ly * cos;
+            sb.Append("BT\n/GkpWmF ").Append(N(fontSize)).Append(" Tf\n")
+              .Append(N(cos)).Append(' ').Append(N(sin)).Append(' ').Append(N(-sin)).Append(' ').Append(N(cos)).Append(' ')
+              .Append(N(ox)).Append(' ').Append(N(oy)).Append(" Tm\n(")
+              .Append(escapedText).Append(") Tj\nET\n");
+        }
+
+        static void AppendImageAt(StringBuilder sb, double cx, double cy, double dw, double dh, double cos, double sin)
+        {
+            sb.Append("q\n1 0 0 1 ").Append(N(cx)).Append(' ').Append(N(cy)).Append(" cm\n")
+              .Append(N(cos)).Append(' ').Append(N(sin)).Append(' ').Append(N(-sin)).Append(' ').Append(N(cos)).Append(" 0 0 cm\n")
+              .Append(N(dw)).Append(" 0 0 ").Append(N(dh)).Append(' ').Append(N(-dw / 2.0)).Append(' ').Append(N(-dh / 2.0))
+              .Append(" cm\n/GkpWmImg Do\nQ\n");
+        }
+
         static int WriteJpegPage(FileStream fs, List<long> offs, byte[] jpg, int pw, int ph,
             double pageW, double pageH, double x, double y, double dw, double dh,
-            int pnFontId, string pnText, PageNumberSettings pn)
+            PageOverlayContext overlay, string pnText)
         {
             int pageId = offs.Count; offs.Add(0);
             int contentId = offs.Count; offs.Add(0);
             int imageId = offs.Count; offs.Add(0);
 
-            string fontRes = pnFontId > 0 ? " /Font << /GkpPn " + pnFontId + " 0 R >>" : "";
+            bool hasPn = overlay != null && overlay.PnFontId > 0 && !string.IsNullOrEmpty(pnText) && overlay.Pn != null;
+            bool hasWm = overlay != null && overlay.WmGsId > 0 && overlay.Wm != null;
+
+            StringBuilder fontEntries = new StringBuilder();
+            if (hasPn) fontEntries.Append(" /GkpPn ").Append(overlay.PnFontId).Append(" 0 R");
+            if (hasWm && overlay.WmFontId > 0) fontEntries.Append(" /GkpWmF ").Append(overlay.WmFontId).Append(" 0 R");
+            string fontRes = fontEntries.Length > 0 ? " /Font <<" + fontEntries + " >>" : "";
+            string gsRes = hasWm ? " /ExtGState << /GkpWmGs " + overlay.WmGsId + " 0 R >>" : "";
+            string wmXobj = (hasWm && overlay.WmImgId > 0) ? " /GkpWmImg " + overlay.WmImgId + " 0 R" : "";
+
             offs[pageId] = fs.Position;
             PdfIO.W(fs, pageId + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + N(pageW) + " " + N(pageH) +
-                  "] /Resources << /XObject << /Im0 " + imageId + " 0 R >>" + fontRes + " >> /Contents " + contentId + " 0 R >>\nendobj\n");
+                  "] /Resources << /XObject << /Im0 " + imageId + " 0 R" + wmXobj + " >>" + fontRes + gsRes + " >> /Contents " + contentId + " 0 R >>\nendobj\n");
 
             string content = "q " + N(dw) + " 0 0 " + N(dh) + " " + N(x) + " " + N(y) + " cm /Im0 Do Q\n";
-            if (pnFontId > 0 && !string.IsNullOrEmpty(pnText) && pn != null)
-                content += BuildPageNumberStream(0, 0, pageW, pageH, 0, pnText, pn);
+            if (hasWm) content += BuildWatermarkStream(0, 0, pageW, pageH, 0, overlay);
+            if (hasPn) content += BuildPageNumberStream(0, 0, pageW, pageH, 0, pnText, overlay.Pn);
 
             offs[contentId] = fs.Position;
             PdfIO.W(fs, contentId + " 0 obj\n<< /Length " + content.Length + " >>\nstream\n" + content + "endstream\nendobj\n");
@@ -1411,15 +1571,59 @@ namespace GambarKePdf
                     offs[1] = fs.Position;
                     PdfIO.W(fs, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
 
+                    PageOverlayContext overlay = new PageOverlayContext();
                     PageNumberSettings pn = st.PageNumbers != null && st.PageNumbers.Enabled ? st.PageNumbers : null;
-                    int pnFontId = 0;
                     if (pn != null)
                     {
-                        pnFontId = offs.Count;
+                        overlay.Pn = pn;
+                        overlay.PnFontId = offs.Count;
                         offs.Add(0);
-                        offs[pnFontId] = fs.Position;
+                        offs[overlay.PnFontId] = fs.Position;
                         string baseFont = pn.FontKind == 1 ? "Times-Roman" : (pn.FontKind == 2 ? "Courier" : "Helvetica");
-                        PdfIO.W(fs, pnFontId + " 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /" + baseFont + " /Encoding /WinAnsiEncoding >>\nendobj\n");
+                        PdfIO.W(fs, overlay.PnFontId + " 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /" + baseFont + " /Encoding /WinAnsiEncoding >>\nendobj\n");
+                    }
+
+                    WatermarkSettings wm = st.Watermark != null && st.Watermark.Enabled ? st.Watermark : null;
+                    if (wm != null)
+                    {
+                        bool validWm = wm.IsImage
+                            ? (!string.IsNullOrEmpty(wm.ImagePath) && File.Exists(wm.ImagePath))
+                            : !string.IsNullOrWhiteSpace(wm.Text);
+                        if (validWm)
+                        {
+                            overlay.Wm = wm;
+                            double op = Math.Max(0.05, Math.Min(1.0, wm.Opacity));
+                            overlay.WmGsId = offs.Count;
+                            offs.Add(0);
+                            offs[overlay.WmGsId] = fs.Position;
+                            PdfIO.W(fs, overlay.WmGsId + " 0 obj\n<< /Type /ExtGState /ca " + N(op) + " /CA " + N(op) + " >>\nendobj\n");
+
+                            if (wm.IsImage)
+                            {
+                                int ow, oh;
+                                using (Bitmap bmp = ImageUtil.Load(wm.ImagePath, 1600, out ow, out oh))
+                                {
+                                    overlay.WmImgW = bmp.Width;
+                                    overlay.WmImgH = bmp.Height;
+                                    byte[] wmJpg = ImageUtil.EncodeJpeg(bmp, 85);
+                                    overlay.WmImgId = offs.Count;
+                                    offs.Add(0);
+                                    offs[overlay.WmImgId] = fs.Position;
+                                    PdfIO.W(fs, overlay.WmImgId + " 0 obj\n<< /Type /XObject /Subtype /Image /Width " + bmp.Width + " /Height " + bmp.Height +
+                                          " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + wmJpg.Length + " >>\nstream\n");
+                                    fs.Write(wmJpg, 0, wmJpg.Length);
+                                    PdfIO.W(fs, "\nendstream\nendobj\n");
+                                }
+                            }
+                            else
+                            {
+                                overlay.WmFontId = offs.Count;
+                                offs.Add(0);
+                                offs[overlay.WmFontId] = fs.Position;
+                                string baseFont = wm.FontKind == 1 ? "Times-Roman" : (wm.FontKind == 2 ? "Courier" : "Helvetica");
+                                PdfIO.W(fs, overlay.WmFontId + " 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /" + baseFont + " /Encoding /WinAnsiEncoding >>\nendobj\n");
+                            }
+                        }
                     }
 
                     for (int i = 0; i < n; i++)
@@ -1450,7 +1654,7 @@ namespace GambarKePdf
                                             if (spec.Rotation == 90 || spec.Rotation == 270) { double t = pageW; pageW = pageH; pageH = t; }
                                             pageW = Math.Max(1.0, pageW * (1.0 - spec.CropLeft - spec.CropRight));
                                             pageH = Math.Max(1.0, pageH * (1.0 - spec.CropTop - spec.CropBottom));
-                                            pid = WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, 0, 0, pageW, pageH, pnFontId, pnText, pn);
+                                            pid = WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, 0, 0, pageW, pageH, overlay, pnText);
                                         }
                                     }
                                 }
@@ -1465,7 +1669,7 @@ namespace GambarKePdf
                                     pdfCache[spec.Path] = reader;
                                     pdfObjMaps[spec.Path] = new Dictionary<int, int>();
                                 }
-                                pid = reader.CopyPageTo(spec.PdfPageIndex, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, pnFontId, pnText, pn, fs, offs, pdfObjMaps[spec.Path]);
+                                pid = reader.CopyPageTo(spec.PdfPageIndex, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, overlay, pnText, fs, offs, pdfObjMaps[spec.Path]);
                             }
                             pageIds.Add(pid);
                         }
@@ -1496,7 +1700,7 @@ namespace GambarKePdf
                                 x = (bw - dw) / 2; y = (bh - dh) / 2;
                             }
 
-                            pageIds.Add(WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, x, y, dw, dh, pnFontId, pnText, pn));
+                            pageIds.Add(WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, x, y, dw, dh, overlay, pnText));
                         }
 
                         if (progress != null) progress(i + 1);

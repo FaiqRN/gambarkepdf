@@ -73,9 +73,10 @@ namespace GambarKePdf
         PictureBox pic;
         Label info, hint;
         ToolStrip tools;
-        ToolStripButton btnPageNum;
+        ToolStripButton btnPageNum, btnWatermark;
         ComboBox cbPage, cbMargin, cbQuality;
         PageNumberSettings pageNumbers = new PageNumberSettings();
+        WatermarkSettings watermark = new WatermarkSettings();
         Button btnSave;
         Panel bottom;
         StatusStrip status;
@@ -272,6 +273,8 @@ namespace GambarKePdf
             tools.Items.Add(MakeButton("Ekspor Gambar...", "Ekspor halaman menjadi file gambar PNG atau JPG", delegate { ExportImages(); }));
             btnPageNum = MakeButton("No. Halaman...", "Atur penomoran halaman saat menyimpan PDF", delegate { ConfigurePageNumbers(); });
             tools.Items.Add(btnPageNum);
+            btnWatermark = MakeButton("Watermark...", "Atur watermark teks atau gambar saat menyimpan PDF", delegate { ConfigureWatermark(); });
+            tools.Items.Add(btnWatermark);
 
             // ---- status
             status = new StatusStrip();
@@ -343,11 +346,13 @@ namespace GambarKePdf
             bool sel = lv.SelectedIndices.Count > 0;
             if (btnPageNum != null)
                 btnPageNum.Text = pageNumbers.Enabled ? "No. Halaman (Aktif)..." : "No. Halaman...";
+            if (btnWatermark != null)
+                btnWatermark.Text = watermark.Enabled ? "Watermark (Aktif)..." : "Watermark...";
             foreach (ToolStripItem t in tools.Items)
             {
                 ToolStripButton b = t as ToolStripButton;
                 if (b == null || b.Text == "Tambah File") continue;
-                b.Enabled = (b.Text == "Kosongkan" || b.Text == "Pisah PDF..." || b.Text == "Ekspor Gambar..." || b == btnPageNum) ? has : sel;
+                b.Enabled = (b.Text == "Kosongkan" || b.Text == "Pisah PDF..." || b.Text == "Ekspor Gambar..." || b == btnPageNum || b == btnWatermark) ? has : sel;
             }
             btnSave.Enabled = has;
             btnSave.BackColor = has ? Color.FromArgb(0, 103, 192) : Color.FromArgb(160, 175, 190);
@@ -1086,6 +1091,7 @@ namespace GambarKePdf
             st.MaxPixels = q == 0 ? 3200 : (q == 1 ? 1800 : 1200);
             st.CompressPdf = q > 0;
             st.PageNumbers = pageNumbers.Enabled ? pageNumbers : null;
+            st.Watermark = watermark.Enabled ? watermark : null;
         }
 
         void ConfigurePageNumbers()
@@ -1232,6 +1238,234 @@ namespace GambarKePdf
                 pageNumbers.FontSize = (double)numSize.Value;
                 pageNumbers.MarginFactor = new double[] { 0.02, 0.035, 0.05 }[cbMgn.SelectedIndex];
                 pageNumbers.TextColor = pickedColor;
+                UpdateState();
+            }
+        }
+
+        void ConfigureWatermark()
+        {
+            if (busy) return;
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Watermark PDF";
+                dlg.Font = Font;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.ClientSize = new Size(S(435), S(380));
+
+                CheckBox chkEnable = new CheckBox();
+                chkEnable.Text = "Tambahkan watermark saat menyimpan PDF";
+                chkEnable.Location = new Point(S(16), S(16));
+                chkEnable.AutoSize = true;
+                chkEnable.Checked = watermark.Enabled;
+
+                RadioButton rbText = new RadioButton();
+                rbText.Text = "Teks";
+                rbText.Location = new Point(S(16), S(46));
+                rbText.AutoSize = true;
+                rbText.Checked = !watermark.IsImage;
+
+                RadioButton rbImage = new RadioButton();
+                rbImage.Text = "Gambar";
+                rbImage.Location = new Point(S(95), S(46));
+                rbImage.AutoSize = true;
+                rbImage.Checked = watermark.IsImage;
+
+                Func<string, int, Label> addLbl = delegate(string txt, int y)
+                {
+                    Label l = new Label();
+                    l.Text = txt;
+                    l.Location = new Point(S(16), y + S(3));
+                    l.AutoSize = true;
+                    dlg.Controls.Add(l);
+                    return l;
+                };
+
+                addLbl("Teks watermark:", S(78));
+                TextBox txtWm = new TextBox();
+                txtWm.Location = new Point(S(145), S(75));
+                txtWm.Width = S(270);
+                txtWm.Text = string.IsNullOrEmpty(watermark.Text) ? "RAHASIA" : watermark.Text;
+
+                addLbl("Font & Ukuran:", S(112));
+                ComboBox cbFont = new ComboBox();
+                cbFont.DropDownStyle = ComboBoxStyle.DropDownList;
+                cbFont.Items.AddRange(new string[] { "Helvetica", "Times-Roman", "Courier" });
+                cbFont.SelectedIndex = Math.Max(0, Math.Min(2, watermark.FontKind));
+                cbFont.Location = new Point(S(145), S(109));
+                cbFont.Width = S(180);
+
+                NumericUpDown numSize = new NumericUpDown();
+                numSize.Location = new Point(S(332), S(109));
+                numSize.Width = S(83);
+                numSize.Minimum = 8;
+                numSize.Maximum = 200;
+                numSize.Value = Math.Max(8, Math.Min(200, (decimal)watermark.FontSize));
+
+                addLbl("File gambar:", S(146));
+                TextBox txtImg = new TextBox();
+                txtImg.Location = new Point(S(145), S(143));
+                txtImg.Width = S(180);
+                txtImg.ReadOnly = true;
+                txtImg.Text = watermark.ImagePath ?? "";
+
+                Button btnBrowseImg = new Button();
+                btnBrowseImg.Text = "Pilih...";
+                btnBrowseImg.Location = new Point(S(332), S(142));
+                btnBrowseImg.Size = new Size(S(83), S(24));
+                btnBrowseImg.Click += delegate
+                {
+                    using (OpenFileDialog ofd = new OpenFileDialog())
+                    {
+                        ofd.Title = "Pilih Gambar Watermark";
+                        ofd.Filter = "Gambar|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff|Semua file|*.*";
+                        if (ofd.ShowDialog(dlg) == DialogResult.OK) txtImg.Text = ofd.FileName;
+                    }
+                };
+
+                addLbl("Skala gambar (%):", S(180));
+                NumericUpDown numScale = new NumericUpDown();
+                numScale.Location = new Point(S(145), S(178));
+                numScale.Width = S(85);
+                numScale.Minimum = 5;
+                numScale.Maximum = 100;
+                numScale.Value = Math.Max(5, Math.Min(100, (decimal)Math.Round(watermark.ImageScale * 100.0)));
+
+                addLbl("Rotasi & Opasitas:", S(214));
+                NumericUpDown numRot = new NumericUpDown();
+                numRot.Location = new Point(S(145), S(212));
+                numRot.Width = S(75);
+                numRot.Minimum = -180;
+                numRot.Maximum = 180;
+                numRot.Value = Math.Max(-180, Math.Min(180, (decimal)Math.Round(watermark.Rotation)));
+
+                Label lblDeg = new Label();
+                lblDeg.Text = "°   Opasitas (%):";
+                lblDeg.Location = new Point(S(224), S(215));
+                lblDeg.AutoSize = true;
+
+                NumericUpDown numOp = new NumericUpDown();
+                numOp.Location = new Point(S(332), S(212));
+                numOp.Width = S(83);
+                numOp.Minimum = 5;
+                numOp.Maximum = 100;
+                numOp.Value = Math.Max(5, Math.Min(100, (decimal)Math.Round(watermark.Opacity * 100.0)));
+
+                CheckBox chkTile = new CheckBox();
+                chkTile.Text = "Ulangi (Grid)  —  Jarak (pt):";
+                chkTile.Location = new Point(S(16), S(250));
+                chkTile.AutoSize = true;
+                chkTile.Checked = watermark.Tiled;
+
+                NumericUpDown numSpacer = new NumericUpDown();
+                numSpacer.Location = new Point(S(215), S(248));
+                numSpacer.Width = S(80);
+                numSpacer.Minimum = 10;
+                numSpacer.Maximum = 400;
+                numSpacer.Value = Math.Max(10, Math.Min(400, watermark.Spacer));
+
+                addLbl("Warna teks:", S(286));
+                Color pickedColor = watermark.TextColor;
+                Button btnColor = new Button();
+                btnColor.Text = "Pilih Warna...";
+                btnColor.Location = new Point(S(145), S(283));
+                btnColor.Size = new Size(S(110), S(26));
+                Panel pnlColor = new Panel();
+                pnlColor.Location = new Point(S(262), S(284));
+                pnlColor.Size = new Size(S(24), S(24));
+                pnlColor.BorderStyle = BorderStyle.FixedSingle;
+                pnlColor.BackColor = pickedColor;
+                btnColor.Click += delegate
+                {
+                    using (ColorDialog cd = new ColorDialog())
+                    {
+                        cd.Color = pickedColor;
+                        if (cd.ShowDialog(dlg) == DialogResult.OK)
+                        {
+                            pickedColor = cd.Color;
+                            pnlColor.BackColor = pickedColor;
+                        }
+                    }
+                };
+
+                Button btnOk = new Button();
+                btnOk.Text = "Simpan";
+                btnOk.Location = new Point(S(249), S(334));
+                btnOk.Size = new Size(S(80), S(28));
+
+                Button btnCancel = new Button();
+                btnCancel.Text = "Batal";
+                btnCancel.DialogResult = DialogResult.Cancel;
+                btnCancel.Location = new Point(S(335), S(334));
+                btnCancel.Size = new Size(S(80), S(28));
+
+                Action syncEnabled = delegate
+                {
+                    bool on = chkEnable.Checked;
+                    bool isImg = rbImage.Checked;
+                    rbText.Enabled = on; rbImage.Enabled = on;
+                    txtWm.Enabled = on && !isImg;
+                    cbFont.Enabled = on && !isImg;
+                    numSize.Enabled = on && !isImg;
+                    btnColor.Enabled = on && !isImg;
+                    txtImg.Enabled = on && isImg;
+                    btnBrowseImg.Enabled = on && isImg;
+                    numScale.Enabled = on && isImg;
+                    numRot.Enabled = on;
+                    numOp.Enabled = on;
+                    chkTile.Enabled = on;
+                    numSpacer.Enabled = on && chkTile.Checked;
+                };
+                chkEnable.CheckedChanged += delegate { syncEnabled(); };
+                rbText.CheckedChanged += delegate { syncEnabled(); };
+                rbImage.CheckedChanged += delegate { syncEnabled(); };
+                chkTile.CheckedChanged += delegate { syncEnabled(); };
+                syncEnabled();
+
+                btnOk.Click += delegate
+                {
+                    if (chkEnable.Checked)
+                    {
+                        if (rbImage.Checked && (string.IsNullOrWhiteSpace(txtImg.Text) || !File.Exists(txtImg.Text)))
+                        {
+                            MessageBox.Show(dlg, "Pilih file gambar watermark yang valid.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            return;
+                        }
+                        if (!rbImage.Checked && string.IsNullOrWhiteSpace(txtWm.Text))
+                        {
+                            MessageBox.Show(dlg, "Masukkan teks watermark.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            return;
+                        }
+                    }
+                    dlg.DialogResult = DialogResult.OK;
+                    dlg.Close();
+                };
+
+                dlg.AcceptButton = btnOk;
+                dlg.CancelButton = btnCancel;
+                dlg.Controls.AddRange(new Control[]
+                {
+                    chkEnable, rbText, rbImage, txtWm, cbFont, numSize,
+                    txtImg, btnBrowseImg, numScale, numRot, lblDeg, numOp,
+                    chkTile, numSpacer, btnColor, pnlColor, btnOk, btnCancel
+                });
+
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                watermark.Enabled = chkEnable.Checked;
+                watermark.IsImage = rbImage.Checked;
+                watermark.Text = txtWm.Text;
+                watermark.FontKind = cbFont.SelectedIndex;
+                watermark.FontSize = (double)numSize.Value;
+                watermark.ImagePath = txtImg.Text;
+                watermark.ImageScale = (double)numScale.Value / 100.0;
+                watermark.Rotation = (double)numRot.Value;
+                watermark.Opacity = (double)numOp.Value / 100.0;
+                watermark.Tiled = chkTile.Checked;
+                watermark.Spacer = (int)numSpacer.Value;
+                watermark.TextColor = pickedColor;
                 UpdateState();
             }
         }
