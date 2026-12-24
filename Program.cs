@@ -73,12 +73,19 @@ namespace GambarKePdf
         PictureBox pic;
         Label info, hint;
         ToolStrip tools;
-        ToolStripButton btnPageNum, btnWatermark, btnMetadata, btnNup;
+        ToolStripButton btnPageNum, btnWatermark, btnMetadata, btnNup, btnExtractImg, btnCompress, btnFlatten;
         ComboBox cbPage, cbMargin, cbQuality;
         PageNumberSettings pageNumbers = new PageNumberSettings();
         WatermarkSettings watermark = new WatermarkSettings();
         PdfMetadata metadata = new PdfMetadata();
         MultiPageLayoutSettings multiPage = new MultiPageLayoutSettings();
+        bool advCompActive;
+        int advJpegQuality = 75;
+        int advMaxPixels = 1800;
+        bool advCompressPdf = true;
+        bool advGrayscale;
+        bool flattenPdf;
+        bool flattenRaster = true;
         Button btnSave;
         Panel bottom;
         StatusStrip status;
@@ -273,6 +280,8 @@ namespace GambarKePdf
             tools.Items.Add(new ToolStripSeparator());
             tools.Items.Add(MakeButton("Pisah PDF...", "Pisah daftar halaman menjadi beberapa file PDF terpisah", delegate { SplitPdf(); }));
             tools.Items.Add(MakeButton("Ekspor Gambar...", "Ekspor halaman menjadi file gambar PNG atau JPG", delegate { ExportImages(); }));
+            btnExtractImg = MakeButton("Ekstrak Gambar...", "Ekstrak gambar asli (/Subtype /Image) yang tertanam di dalam PDF", delegate { ExtractEmbeddedImages(); });
+            tools.Items.Add(btnExtractImg);
             btnPageNum = MakeButton("No. Halaman...", "Atur penomoran halaman saat menyimpan PDF", delegate { ConfigurePageNumbers(); });
             tools.Items.Add(btnPageNum);
             btnWatermark = MakeButton("Watermark...", "Atur watermark teks atau gambar saat menyimpan PDF", delegate { ConfigureWatermark(); });
@@ -281,6 +290,10 @@ namespace GambarKePdf
             tools.Items.Add(btnMetadata);
             btnNup = MakeButton("Tata Letak N-up...", "Gabungkan beberapa halaman menjadi 1 lembar (2-up, 4-up, 6-up, 9-up, 16-up)", delegate { ConfigureMultiPageLayout(); });
             tools.Items.Add(btnNup);
+            btnCompress = MakeButton("Kompresi...", "Atur kompresi lanjutan (kualitas JPEG, resolusi maks) dan mode abu-abu (Grayscale)", delegate { ConfigureCompression(); });
+            tools.Items.Add(btnCompress);
+            btnFlatten = MakeButton("Ratakan PDF...", "Ratakan form dan anotasi PDF menjadi konten statis atau raster (Flatten)", delegate { ConfigureFlatten(); });
+            tools.Items.Add(btnFlatten);
 
             // ---- status
             status = new StatusStrip();
@@ -349,6 +362,8 @@ namespace GambarKePdf
                                  "Seret item untuk mengubah urutan halaman.";
             }
             bool has = items.Count > 0;
+            bool hasPdf = false;
+            foreach (Item it in items) if (it.IsPdf) { hasPdf = true; break; }
             bool sel = lv.SelectedIndices.Count > 0;
             if (btnPageNum != null)
                 btnPageNum.Text = pageNumbers.Enabled ? "No. Halaman (Aktif)..." : "No. Halaman...";
@@ -358,11 +373,16 @@ namespace GambarKePdf
                 btnMetadata.Text = metadata.Enabled ? "Metadata (Aktif)..." : "Metadata...";
             if (btnNup != null)
                 btnNup.Text = multiPage.Enabled ? "N-up (" + multiPage.PagesPerSheet + ")..." : "Tata Letak N-up...";
+            if (btnCompress != null)
+                btnCompress.Text = advCompActive ? (advGrayscale ? "Kompresi + Abu-abu..." : "Kompresi (Aktif)...") : "Kompresi...";
+            if (btnFlatten != null)
+                btnFlatten.Text = flattenPdf ? "Ratakan PDF (Aktif)..." : "Ratakan PDF...";
             foreach (ToolStripItem t in tools.Items)
             {
                 ToolStripButton b = t as ToolStripButton;
                 if (b == null || b.Text == "Tambah File") continue;
-                b.Enabled = (b.Text == "Kosongkan" || b.Text == "Pisah PDF..." || b.Text == "Ekspor Gambar..." || b == btnPageNum || b == btnWatermark || b == btnMetadata || b == btnNup) ? has : sel;
+                if (b == btnExtractImg || b == btnFlatten) { b.Enabled = hasPdf; continue; }
+                b.Enabled = (b.Text == "Kosongkan" || b.Text == "Pisah PDF..." || b.Text == "Ekspor Gambar..." || b == btnPageNum || b == btnWatermark || b == btnMetadata || b == btnNup || b == btnCompress) ? has : sel;
             }
             btnSave.Enabled = has;
             btnSave.BackColor = has ? Color.FromArgb(0, 103, 192) : Color.FromArgb(160, 175, 190);
@@ -1097,13 +1117,25 @@ namespace GambarKePdf
             st.PageMode = cbPage.SelectedIndex;
             st.MarginMm = new int[] { 0, 5, 10, 20 }[cbMargin.SelectedIndex];
             int q = cbQuality.SelectedIndex;
-            st.JpegQuality = q == 0 ? 90 : (q == 1 ? 75 : 55);
-            st.MaxPixels = q == 0 ? 3200 : (q == 1 ? 1800 : 1200);
-            st.CompressPdf = q > 0;
+            if (advCompActive)
+            {
+                st.JpegQuality = advJpegQuality;
+                st.MaxPixels = advMaxPixels;
+                st.CompressPdf = advCompressPdf;
+                st.Grayscale = advGrayscale;
+            }
+            else
+            {
+                st.JpegQuality = q == 0 ? 90 : (q == 1 ? 75 : 55);
+                st.MaxPixels = q == 0 ? 3200 : (q == 1 ? 1800 : 1200);
+                st.CompressPdf = q > 0;
+            }
             st.PageNumbers = pageNumbers.Enabled ? pageNumbers : null;
             st.Watermark = watermark.Enabled ? watermark : null;
             st.Metadata = metadata.Enabled ? metadata : null;
             st.MultiPageLayout = multiPage.Enabled ? multiPage : null;
+            st.FlattenPdf = flattenPdf;
+            st.FlattenRaster = flattenRaster;
         }
 
         void ConfigurePageNumbers()
@@ -1739,6 +1771,169 @@ namespace GambarKePdf
             }
         }
 
+        void ConfigureCompression()
+        {
+            if (busy) return;
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Kompresi Lanjutan & Abu-abu (Grayscale)";
+                dlg.Font = Font;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.ClientSize = new Size(S(410), S(245));
+
+                CheckBox chkActive = new CheckBox();
+                chkActive.Text = "Aktifkan kompresi lanjutan / mode abu-abu saat menyimpan";
+                chkActive.Location = new Point(S(16), S(16));
+                chkActive.AutoSize = true;
+                chkActive.Checked = advCompActive;
+
+                Func<string, int, Label> addLbl = delegate(string txt, int y)
+                {
+                    Label l = new Label();
+                    l.Text = txt;
+                    l.Location = new Point(S(16), y + S(3));
+                    l.AutoSize = true;
+                    dlg.Controls.Add(l);
+                    return l;
+                };
+
+                addLbl("Kualitas JPEG (10–100%):", S(52));
+                NumericUpDown numQual = new NumericUpDown();
+                numQual.Location = new Point(S(210), S(49));
+                numQual.Width = S(90);
+                numQual.Minimum = 10;
+                numQual.Maximum = 100;
+                numQual.Value = Math.Max(10, Math.Min(100, advJpegQuality));
+
+                addLbl("Resolusi maksimum (px):", S(88));
+                NumericUpDown numMaxPx = new NumericUpDown();
+                numMaxPx.Location = new Point(S(210), S(85));
+                numMaxPx.Width = S(90);
+                numMaxPx.Minimum = 400;
+                numMaxPx.Maximum = 4000;
+                numMaxPx.Increment = 100;
+                numMaxPx.Value = Math.Max(400, Math.Min(4000, advMaxPixels));
+
+                CheckBox chkCompPdf = new CheckBox();
+                chkCompPdf.Text = "Kompres ulang halaman PDF (rasterisasi sesuai kualitas)";
+                chkCompPdf.Location = new Point(S(16), S(122));
+                chkCompPdf.AutoSize = true;
+                chkCompPdf.Checked = advCompressPdf;
+
+                CheckBox chkGray = new CheckBox();
+                chkGray.Text = "Konversi warna ke abu-abu (Grayscale)";
+                chkGray.Location = new Point(S(16), S(150));
+                chkGray.AutoSize = true;
+                chkGray.Checked = advGrayscale;
+
+                Button btnOk = new Button();
+                btnOk.Text = "Simpan";
+                btnOk.DialogResult = DialogResult.OK;
+                btnOk.Location = new Point(S(224), S(195));
+                btnOk.Size = new Size(S(80), S(28));
+
+                Button btnCancel = new Button();
+                btnCancel.Text = "Batal";
+                btnCancel.DialogResult = DialogResult.Cancel;
+                btnCancel.Location = new Point(S(310), S(195));
+                btnCancel.Size = new Size(S(80), S(28));
+
+                Action syncEnabled = delegate
+                {
+                    bool on = chkActive.Checked;
+                    numQual.Enabled = on;
+                    numMaxPx.Enabled = on;
+                    chkCompPdf.Enabled = on;
+                    chkGray.Enabled = on;
+                };
+                chkActive.CheckedChanged += delegate { syncEnabled(); };
+                syncEnabled();
+
+                dlg.AcceptButton = btnOk;
+                dlg.CancelButton = btnCancel;
+                dlg.Controls.AddRange(new Control[]
+                {
+                    chkActive, numQual, numMaxPx, chkCompPdf, chkGray, btnOk, btnCancel
+                });
+
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                advCompActive = chkActive.Checked;
+                advJpegQuality = (int)numQual.Value;
+                advMaxPixels = (int)numMaxPx.Value;
+                advCompressPdf = chkCompPdf.Checked;
+                advGrayscale = chkGray.Checked;
+                UpdateState();
+            }
+        }
+
+        void ConfigureFlatten()
+        {
+            if (busy) return;
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Ratakan PDF (Flatten Form & Anotasi)";
+                dlg.Font = Font;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.ClientSize = new Size(S(430), S(180));
+
+                CheckBox chkEnable = new CheckBox();
+                chkEnable.Text = "Ratakan form & anotasi (Flatten) saat menyimpan PDF";
+                chkEnable.Location = new Point(S(16), S(16));
+                chkEnable.AutoSize = true;
+                chkEnable.Checked = flattenPdf;
+
+                RadioButton rbRaster = new RadioButton();
+                rbRaster.Text = "Mode Raster (paling akurat untuk semua form, tanda tangan & komentar)";
+                rbRaster.Location = new Point(S(24), S(50));
+                rbRaster.AutoSize = true;
+                rbRaster.Checked = flattenRaster;
+
+                RadioButton rbVector = new RadioButton();
+                rbVector.Text = "Mode Vektor (pertahankan teks; panggang appearance /AP anotasi)";
+                rbVector.Location = new Point(S(24), S(78));
+                rbVector.AutoSize = true;
+                rbVector.Checked = !flattenRaster;
+
+                Button btnOk = new Button();
+                btnOk.Text = "Simpan";
+                btnOk.DialogResult = DialogResult.OK;
+                btnOk.Location = new Point(S(244), S(128));
+                btnOk.Size = new Size(S(80), S(28));
+
+                Button btnCancel = new Button();
+                btnCancel.Text = "Batal";
+                btnCancel.DialogResult = DialogResult.Cancel;
+                btnCancel.Location = new Point(S(330), S(128));
+                btnCancel.Size = new Size(S(80), S(28));
+
+                Action syncEnabled = delegate
+                {
+                    bool on = chkEnable.Checked;
+                    rbRaster.Enabled = on;
+                    rbVector.Enabled = on;
+                };
+                chkEnable.CheckedChanged += delegate { syncEnabled(); };
+                syncEnabled();
+
+                dlg.AcceptButton = btnOk;
+                dlg.CancelButton = btnCancel;
+                dlg.Controls.AddRange(new Control[] { chkEnable, rbRaster, rbVector, btnOk, btnCancel });
+
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                flattenPdf = chkEnable.Checked;
+                flattenRaster = rbRaster.Checked;
+                UpdateState();
+            }
+        }
+
         void SavePdf()
         {
             if (busy) return;
@@ -2038,6 +2233,85 @@ namespace GambarKePdf
                 }
             };
             bw.RunWorkerAsync();
+        }
+
+        void ExtractEmbeddedImages()
+        {
+            if (busy) return;
+            Dictionary<string, List<int>> grouped = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
+            List<string> order = new List<string>();
+            List<int> sel = SelectedIdx();
+            bool useSel = false;
+            foreach (int idx in sel) if (items[idx].IsPdf) { useSel = true; break; }
+
+            IEnumerable<int> sourceIdxs = useSel ? (IEnumerable<int>)sel : EnumerableIndices(items.Count);
+            int totalPages = 0;
+            foreach (int idx in sourceIdxs)
+            {
+                Item it = items[idx];
+                if (!it.IsPdf) continue;
+                List<int> list;
+                if (!grouped.TryGetValue(it.Path, out list))
+                {
+                    list = new List<int>();
+                    grouped[it.Path] = list;
+                    order.Add(it.Path);
+                }
+                if (!list.Contains(it.PdfPageIndex))
+                {
+                    list.Add(it.PdfPageIndex);
+                    totalPages++;
+                }
+            }
+
+            if (order.Count == 0)
+            {
+                MessageBox.Show(this, "Tambahkan file PDF terlebih dahulu untuk mengekstrak gambar.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string outDir;
+            using (FolderBrowserDialog fbd = new FolderBrowserDialog())
+            {
+                fbd.Description = "Pilih folder tujuan untuk menyimpan gambar yang diekstrak dari PDF";
+                try { fbd.SelectedPath = Path.GetDirectoryName(order[0]); } catch { }
+                if (fbd.ShowDialog(this) != DialogResult.OK || string.IsNullOrEmpty(fbd.SelectedPath)) return;
+                outDir = fbd.SelectedPath;
+            }
+
+            List<KeyValuePair<string, List<int>>> targets = new List<KeyValuePair<string, List<int>>>(order.Count);
+            foreach (string p in order) targets.Add(new KeyValuePair<string, List<int>>(p, grouped[p]));
+
+            RunAsync(
+                totalPages,
+                "Mengekstrak gambar dari PDF...",
+                delegate(int p) { return "Memindai gambar: halaman " + p + " / " + totalPages + "..."; },
+                "Ekstrak gambar gagal",
+                delegate(BackgroundWorker bw)
+                {
+                    return PdfImageExtractor.ExtractFromPdfs(targets, outDir, delegate(int done) { bw.ReportProgress(done); });
+                },
+                delegate(object resObj)
+                {
+                    ExtractImagesResult res = (ExtractImagesResult)resObj;
+                    lblStatus.Text = res.Files.Count + " gambar diekstrak ke: " + outDir;
+                    string skipNote = res.Skipped > 0 ? "\n(" + res.Skipped + " gambar dengan format belum didukung dilewati.)" : "";
+                    if (res.Files.Count == 0)
+                    {
+                        MessageBox.Show(this, "Tidak ada gambar yang dapat diekstrak." + skipNote, Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        return;
+                    }
+                    if (MessageBox.Show(this, "Berhasil mengekstrak " + res.Files.Count + " gambar ke:\n" + outDir + skipNote + "\n\nBuka folder tujuan?",
+                        Text, MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                    {
+                        try { Process.Start("explorer.exe", "\"" + outDir + "\""); } catch { }
+                    }
+                });
+        }
+
+        static IEnumerable<int> EnumerableIndices(int count)
+        {
+            for (int i = 0; i < count; i++) yield return i;
         }
 
         bool PromptExportImageOptions(int totalPages, int selectedCount, string defaultBase,

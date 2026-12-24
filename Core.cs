@@ -6,6 +6,7 @@ using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using Windows.Data.Pdf;
@@ -97,6 +98,9 @@ namespace GambarKePdf
         public int JpegQuality; // 1..100
         public int MaxPixels;   // sisi terpanjang maksimum (px)
         public bool CompressPdf; // true = rasterisasi & kompres halaman PDF sesuai kualitas
+        public bool Grayscale;   // true = konversi halaman/gambar ke abu-abu (grayscale)
+        public bool FlattenPdf;  // true = ratakan form & anotasi
+        public bool FlattenRaster = true; // true = rasterisasi, false = panggang /AP vektor
         public PageNumberSettings PageNumbers;
         public WatermarkSettings Watermark;
         public PdfMetadata Metadata;
@@ -276,6 +280,26 @@ namespace GambarKePdf
             return c;
         }
 
+        public static Bitmap ToGrayscale(Bitmap src)
+        {
+            Bitmap dst = new Bitmap(src.Width, src.Height, PixelFormat.Format24bppRgb);
+            using (Graphics g = Graphics.FromImage(dst))
+            using (ImageAttributes ia = new ImageAttributes())
+            {
+                ColorMatrix cm = new ColorMatrix(new float[][]
+                {
+                    new float[] { 0.299f, 0.299f, 0.299f, 0, 0 },
+                    new float[] { 0.587f, 0.587f, 0.587f, 0, 0 },
+                    new float[] { 0.114f, 0.114f, 0.114f, 0, 0 },
+                    new float[] { 0,      0,      0,      1, 0 },
+                    new float[] { 0,      0,      0,      0, 1 }
+                });
+                ia.SetColorMatrix(cm);
+                g.DrawImage(src, new Rectangle(0, 0, src.Width, src.Height), 0, 0, src.Width, src.Height, GraphicsUnit.Pixel, ia);
+            }
+            return dst;
+        }
+
         public static Bitmap CropNormalized(Bitmap src, double left, double top, double right, double bottom)
         {
             if (left <= 0 && top <= 0 && right <= 0 && bottom <= 0)
@@ -448,9 +472,8 @@ namespace GambarKePdf
             s.WriteByte((byte)(IsHex ? '>' : ')'));
         }
 
-        public string Decode()
+        public byte[] GetRawDecodedBytes()
         {
-            byte[] bytes;
             if (IsHex)
             {
                 List<byte> list = new List<byte>(RawBytes.Length / 2);
@@ -463,40 +486,42 @@ namespace GambarKePdf
                     else { list.Add((byte)((hi << 4) | v)); hi = -1; }
                 }
                 if (hi >= 0) list.Add((byte)(hi << 4));
-                bytes = list.ToArray();
+                return list.ToArray();
             }
-            else
+            List<byte> res = new List<byte>(RawBytes.Length);
+            for (int i = 0; i < RawBytes.Length; i++)
             {
-                List<byte> list = new List<byte>(RawBytes.Length);
-                for (int i = 0; i < RawBytes.Length; i++)
+                byte c = RawBytes[i];
+                if (c != '\\') { res.Add(c); continue; }
+                if (i + 1 >= RawBytes.Length) break;
+                byte n = RawBytes[++i];
+                if (n == 'n') res.Add((byte)'\n');
+                else if (n == 'r') res.Add((byte)'\r');
+                else if (n == 't') res.Add((byte)'\t');
+                else if (n == 'b') res.Add((byte)'\b');
+                else if (n == 'f') res.Add((byte)'\f');
+                else if (n == '\r') { if (i + 1 < RawBytes.Length && RawBytes[i + 1] == '\n') i++; }
+                else if (n == '\n') { }
+                else if (n >= '0' && n <= '7')
                 {
-                    byte c = RawBytes[i];
-                    if (c != '\\') { list.Add(c); continue; }
-                    if (i + 1 >= RawBytes.Length) break;
-                    byte n = RawBytes[++i];
-                    if (n == 'n') list.Add((byte)'\n');
-                    else if (n == 'r') list.Add((byte)'\r');
-                    else if (n == 't') list.Add((byte)'\t');
-                    else if (n == 'b') list.Add((byte)'\b');
-                    else if (n == 'f') list.Add((byte)'\f');
-                    else if (n == '\r') { if (i + 1 < RawBytes.Length && RawBytes[i + 1] == '\n') i++; }
-                    else if (n == '\n') { }
-                    else if (n >= '0' && n <= '7')
+                    int oct = n - '0';
+                    for (int k = 0; k < 2 && i + 1 < RawBytes.Length; k++)
                     {
-                        int oct = n - '0';
-                        for (int k = 0; k < 2 && i + 1 < RawBytes.Length; k++)
-                        {
-                            byte d = RawBytes[i + 1];
-                            if (d < '0' || d > '7') break;
-                            oct = (oct << 3) | (d - '0');
-                            i++;
-                        }
-                        list.Add((byte)(oct & 0xFF));
+                        byte d = RawBytes[i + 1];
+                        if (d < '0' || d > '7') break;
+                        oct = (oct << 3) | (d - '0');
+                        i++;
                     }
-                    else list.Add(n);
+                    res.Add((byte)(oct & 0xFF));
                 }
-                bytes = list.ToArray();
+                else res.Add(n);
             }
+            return res.ToArray();
+        }
+
+        public string Decode()
+        {
+            byte[] bytes = GetRawDecodedBytes();
             if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
                 return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
             if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
@@ -1263,7 +1288,7 @@ namespace GambarKePdf
 
         public int CopyPageTo(int pageIndex, int userRotation, Stream outStream, List<long> offs, Dictionary<int, int> objMap)
         {
-            return CopyPageTo(pageIndex, userRotation, 0, 0, 0, 0, null, null, outStream, offs, objMap);
+            return CopyPageTo(pageIndex, userRotation, 0, 0, 0, 0, null, null, false, outStream, offs, objMap);
         }
 
         void ComputePageBoxAndRot(PageNode pn, int userRotation,
@@ -1364,7 +1389,7 @@ namespace GambarKePdf
         }
 
         internal int CopyPageTo(int pageIndex, int userRotation, double cropL, double cropT, double cropR, double cropB,
-            PdfBuilder.PageOverlayContext overlay, string pnText,
+            PdfBuilder.PageOverlayContext overlay, string pnText, bool flattenVector,
             Stream outStream, List<long> offs, Dictionary<int, int> objMap)
         {
             PageNode pn = pages[pageIndex];
@@ -1375,7 +1400,7 @@ namespace GambarKePdf
                 newPage.Entries.Add(kv);
             }
             newPage.Set("Type", new PdfName("Page"));
-            newPage.Set("Parent", new PdfRef(2, 0));
+            newPage.Set("Parent", new PdfRawRef(2));
             if (!newPage.ContainsKey("MediaBox") && pn.InheritedMediaBox != null) newPage.Set("MediaBox", pn.InheritedMediaBox);
             if (!newPage.ContainsKey("CropBox") && pn.InheritedCropBox != null) newPage.Set("CropBox", pn.InheritedCropBox);
             if (!newPage.ContainsKey("Resources") && pn.InheritedResources != null) newPage.Set("Resources", pn.InheritedResources);
@@ -1400,9 +1425,81 @@ namespace GambarKePdf
 
             bool hasPn = overlay != null && overlay.PnFontId > 0 && !string.IsNullOrEmpty(pnText) && overlay.Pn != null;
             bool hasWm = overlay != null && overlay.WmGsId > 0 && overlay.Wm != null;
-            if (hasPn || hasWm)
+            List<KeyValuePair<string, PdfVal>> flatXObjs = null;
+            StringBuilder flatStream = null;
+            if (flattenVector)
+            {
+                PdfArray annots = Resolve(newPage.Get("Annots")) as PdfArray;
+                if (annots != null && annots.Items.Count > 0)
+                {
+                    flatXObjs = new List<KeyValuePair<string, PdfVal>>();
+                    flatStream = new StringBuilder();
+                    for (int i = 0; i < annots.Items.Count; i++)
+                    {
+                        PdfDict annot = Resolve(annots.Items[i]) as PdfDict;
+                        if (annot == null) continue;
+                        PdfInt flagsVal = Resolve(annot.Get("F")) as PdfInt;
+                        long flags = flagsVal != null ? flagsVal.Value : 0;
+                        if ((flags & 2) != 0 || (flags & 32) != 0) continue; // Hidden atau NoView
+
+                        PdfArray rect = Resolve(annot.Get("Rect")) as PdfArray;
+                        PdfDict ap = Resolve(annot.Get("AP")) as PdfDict;
+                        if (rect == null || rect.Items.Count < 4 || ap == null) continue;
+                        PdfVal apN = ap.Get("N");
+                        PdfVal apNResolved = Resolve(apN);
+                        if (apNResolved is PdfDict && !(apNResolved is PdfStream))
+                        {
+                            PdfName asName = Resolve(annot.Get("AS")) as PdfName;
+                            if (asName != null)
+                            {
+                                apN = ((PdfDict)apNResolved).Get(asName.Raw);
+                                apNResolved = Resolve(apN);
+                            }
+                        }
+                        PdfStream apStm = apNResolved as PdfStream;
+                        if (apStm == null) continue;
+
+                        double rx1 = AsDouble(Resolve(rect.Items[0])), ry1 = AsDouble(Resolve(rect.Items[1]));
+                        double rx2 = AsDouble(Resolve(rect.Items[2])), ry2 = AsDouble(Resolve(rect.Items[3]));
+                        if (rx2 < rx1) { double t = rx1; rx1 = rx2; rx2 = t; }
+                        if (ry2 < ry1) { double t = ry1; ry1 = ry2; ry2 = t; }
+                        double rw = rx2 - rx1, rh = ry2 - ry1;
+                        if (rw <= 0 || rh <= 0) continue;
+
+                        double abx1 = 0, aby1 = 0, abx2 = rw, aby2 = rh;
+                        PdfArray abox = Resolve(apStm.Dict.Get("BBox")) as PdfArray;
+                        if (abox != null && abox.Items.Count >= 4)
+                        {
+                            abx1 = AsDouble(Resolve(abox.Items[0])); aby1 = AsDouble(Resolve(abox.Items[1]));
+                            abx2 = AsDouble(Resolve(abox.Items[2])); aby2 = AsDouble(Resolve(abox.Items[3]));
+                        }
+                        double abw = Math.Max(0.001, abx2 - abx1), abh = Math.Max(0.001, aby2 - aby1);
+                        double sx = rw / abw, sy = rh / abh;
+                        double tx = rx1 - sx * abx1, ty = ry1 - sy * aby1;
+
+                        string name = "GkpFl" + flatXObjs.Count;
+                        flatXObjs.Add(new KeyValuePair<string, PdfVal>(name, apN));
+                        flatStream.Append("q\n")
+                            .Append(sx.ToString("0.####", CultureInfo.InvariantCulture)).Append(" 0 0 ")
+                            .Append(sy.ToString("0.####", CultureInfo.InvariantCulture)).Append(' ')
+                            .Append(tx.ToString("0.####", CultureInfo.InvariantCulture)).Append(' ')
+                            .Append(ty.ToString("0.####", CultureInfo.InvariantCulture)).Append(" cm\n/")
+                            .Append(name).Append(" Do\nQ\n");
+                    }
+                }
+                newPage.Remove("Annots");
+            }
+            bool hasFlat = flatXObjs != null && flatXObjs.Count > 0;
+            if (hasPn || hasWm || hasFlat)
             {
                 PdfDict resDict = CloneDictShallow(Resolve(newPage.Get("Resources")) as PdfDict);
+                if (hasFlat)
+                {
+                    PdfDict xobjDict = CloneDictShallow(Resolve(resDict.Get("XObject")) as PdfDict);
+                    for (int i = 0; i < flatXObjs.Count; i++)
+                        xobjDict.Set(flatXObjs[i].Key, flatXObjs[i].Value);
+                    resDict.Set("XObject", xobjDict);
+                }
                 if (hasPn)
                 {
                     PdfDict fontDict = CloneDictShallow(Resolve(resDict.Get("Font")) as PdfDict);
@@ -1430,6 +1527,7 @@ namespace GambarKePdf
                 newPage.Set("Resources", resDict);
 
                 StringBuilder ov = new StringBuilder();
+                if (hasFlat) ov.Append(flatStream.ToString());
                 if (hasWm) ov.Append(PdfBuilder.BuildWatermarkStream(bx1, by1, bx2, by2, totalRot, overlay));
                 if (hasPn) ov.Append(PdfBuilder.BuildPageNumberStream(bx1, by1, bx2, by2, totalRot, pnText, overlay.Pn));
                 string ovStr = ov.ToString();
@@ -1468,6 +1566,221 @@ namespace GambarKePdf
                 WriteObj(outStream, offs, objMap[oldId], val, objMap);
             }
             return newPageId;
+        }
+
+        internal void ExtractImages(IList<int> pageIndices, string outputDir, string baseName,
+            List<string> created, ref int skipped, HashSet<int> visitedObjs, Action<int> progress)
+        {
+            int count = pageIndices != null ? pageIndices.Count : pages.Count;
+            for (int i = 0; i < count; i++)
+            {
+                int pi = pageIndices != null ? pageIndices[i] : i;
+                if (pi >= 0 && pi < pages.Count)
+                {
+                    PageNode pn = pages[pi];
+                    PdfDict resDict = Resolve(pn.PageDict.Get("Resources") ?? pn.InheritedResources) as PdfDict;
+                    if (resDict != null)
+                        ExtractImagesFromResources(resDict, outputDir, baseName, created, ref skipped, visitedObjs);
+                }
+                if (progress != null) progress(i + 1);
+            }
+        }
+
+        void ExtractImagesFromResources(PdfDict resDict, string outputDir, string baseName,
+            List<string> created, ref int skipped, HashSet<int> visitedObjs)
+        {
+            PdfDict xobjDict = Resolve(resDict.Get("XObject")) as PdfDict;
+            if (xobjDict == null) return;
+            for (int i = 0; i < xobjDict.Entries.Count; i++)
+            {
+                PdfVal v = xobjDict.Entries[i].Value;
+                if (v is PdfRef)
+                {
+                    int objNum = ((PdfRef)v).ObjNum;
+                    if (!visitedObjs.Add(objNum)) continue;
+                }
+                PdfStream stm = Resolve(v) as PdfStream;
+                if (stm == null) continue;
+                PdfName sub = Resolve(stm.Dict.Get("Subtype")) as PdfName;
+                if (sub == null) continue;
+                if (sub.Raw == "Form")
+                {
+                    PdfDict formRes = Resolve(stm.Dict.Get("Resources")) as PdfDict;
+                    if (formRes != null)
+                        ExtractImagesFromResources(formRes, outputDir, baseName, created, ref skipped, visitedObjs);
+                }
+                else if (sub.Raw == "Image")
+                {
+                    string outFile;
+                    if (TrySaveImageStream(stm, outputDir, baseName, created.Count + 1, out outFile))
+                        created.Add(outFile);
+                    else
+                        skipped++;
+                }
+            }
+        }
+
+        string GetSingleFilterName(PdfStream stm)
+        {
+            PdfVal fv = Resolve(stm.Dict.Get("Filter"));
+            if (fv is PdfName) return ((PdfName)fv).Raw;
+            if (fv is PdfArray && ((PdfArray)fv).Items.Count == 1)
+            {
+                PdfName fn = Resolve(((PdfArray)fv).Items[0]) as PdfName;
+                if (fn != null) return fn.Raw;
+            }
+            if (fv is PdfArray && ((PdfArray)fv).Items.Count > 1) return "__MULTI__";
+            return null;
+        }
+
+        bool TrySaveImageStream(PdfStream stm, string outputDir, string baseName, int seq, out string outPath)
+        {
+            outPath = null;
+            string filter = GetSingleFilterName(stm);
+            string num = seq.ToString("D3", CultureInfo.InvariantCulture);
+
+            if (filter == "DCTDecode")
+            {
+                outPath = Path.Combine(outputDir, baseName + "_" + num + ".jpg");
+                File.WriteAllBytes(outPath, stm.Data);
+                return true;
+            }
+
+            if (filter != null && filter != "FlateDecode") return false;
+
+            PdfInt wVal = Resolve(stm.Dict.Get("Width")) as PdfInt;
+            PdfInt hVal = Resolve(stm.Dict.Get("Height")) as PdfInt;
+            if (wVal == null || hVal == null || wVal.Value <= 0 || hVal.Value <= 0) return false;
+            int w = (int)wVal.Value, h = (int)hVal.Value;
+            PdfInt bpcVal = Resolve(stm.Dict.Get("BitsPerComponent")) as PdfInt;
+            int bpc = bpcVal != null ? (int)bpcVal.Value : 8;
+
+            int channels = 0;
+            byte[] palette = null;
+            PdfVal csVal = Resolve(stm.Dict.Get("ColorSpace"));
+            if (csVal is PdfName)
+            {
+                string cs = ((PdfName)csVal).Raw;
+                if (cs == "DeviceRGB") channels = 3;
+                else if (cs == "DeviceGray") channels = 1;
+            }
+            else if (csVal is PdfArray && ((PdfArray)csVal).Items.Count >= 2)
+            {
+                PdfArray csArr = (PdfArray)csVal;
+                PdfName csName = Resolve(csArr.Items[0]) as PdfName;
+                if (csName != null && csName.Raw == "ICCBased")
+                {
+                    PdfStream icc = Resolve(csArr.Items[1]) as PdfStream;
+                    PdfInt nVal = icc != null ? Resolve(icc.Dict.Get("N")) as PdfInt : null;
+                    if (nVal != null && (nVal.Value == 1 || nVal.Value == 3)) channels = (int)nVal.Value;
+                }
+                else if (csName != null && csName.Raw == "Indexed" && csArr.Items.Count >= 4)
+                {
+                    PdfName baseCs = Resolve(csArr.Items[1]) as PdfName;
+                    if (baseCs != null && baseCs.Raw == "DeviceRGB")
+                    {
+                        PdfVal lookupVal = Resolve(csArr.Items[3]);
+                        if (lookupVal is PdfString) palette = ((PdfString)lookupVal).GetRawDecodedBytes();
+                        else if (lookupVal is PdfStream) palette = DecodeStream((PdfStream)lookupVal);
+                        if (palette != null && palette.Length >= 3) channels = 1;
+                    }
+                }
+            }
+
+            if (channels == 0 || (bpc != 8 && !(bpc == 1 && channels == 1 && palette == null))) return false;
+
+            byte[] raw;
+            try { raw = DecodeStream(stm); }
+            catch { return false; }
+
+            byte[] alpha = null;
+            PdfStream smStm = Resolve(stm.Dict.Get("SMask")) as PdfStream;
+            if (smStm != null)
+            {
+                PdfInt sw = Resolve(smStm.Dict.Get("Width")) as PdfInt;
+                PdfInt sh = Resolve(smStm.Dict.Get("Height")) as PdfInt;
+                PdfInt sbpc = Resolve(smStm.Dict.Get("BitsPerComponent")) as PdfInt;
+                string sf = GetSingleFilterName(smStm);
+                if (sw != null && sh != null && sw.Value == w && sh.Value == h &&
+                    (sbpc == null || sbpc.Value == 8) && (sf == null || sf == "FlateDecode"))
+                {
+                    try
+                    {
+                        byte[] smRaw = DecodeStream(smStm);
+                        if (smRaw.Length >= w * h) alpha = smRaw;
+                    }
+                    catch { alpha = null; }
+                }
+            }
+
+            bool hasAlpha = alpha != null;
+            PixelFormat pf = hasAlpha ? PixelFormat.Format32bppArgb : PixelFormat.Format24bppRgb;
+            int bpp = hasAlpha ? 4 : 3;
+
+            using (Bitmap bmp = new Bitmap(w, h, pf))
+            {
+                BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, pf);
+                try
+                {
+                    int stride = bd.Stride;
+                    byte[] dst = new byte[stride * h];
+                    if (bpc == 1)
+                    {
+                        int rowBytes = (w + 7) / 8;
+                        for (int y = 0; y < h; y++)
+                        {
+                            int srcRow = y * rowBytes;
+                            int dstRow = y * stride;
+                            for (int x = 0; x < w; x++)
+                            {
+                                int sIdx = srcRow + (x >> 3);
+                                byte gray = (sIdx < raw.Length && ((raw[sIdx] >> (7 - (x & 7))) & 1) != 0) ? (byte)255 : (byte)0;
+                                int dIdx = dstRow + x * bpp;
+                                dst[dIdx] = gray; dst[dIdx + 1] = gray; dst[dIdx + 2] = gray;
+                                if (hasAlpha) dst[dIdx + 3] = alpha[y * w + x];
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (int y = 0; y < h; y++)
+                        {
+                            int dstRow = y * stride;
+                            for (int x = 0; x < w; x++)
+                            {
+                                int px = y * w + x;
+                                int sIdx = px * channels;
+                                byte r = 0, g = 0, b = 0;
+                                if (palette != null && sIdx < raw.Length)
+                                {
+                                    int pIdx = raw[sIdx] * 3;
+                                    if (pIdx + 2 < palette.Length) { r = palette[pIdx]; g = palette[pIdx + 1]; b = palette[pIdx + 2]; }
+                                }
+                                else if (channels == 3 && sIdx + 2 < raw.Length)
+                                {
+                                    r = raw[sIdx]; g = raw[sIdx + 1]; b = raw[sIdx + 2];
+                                }
+                                else if (channels == 1 && sIdx < raw.Length)
+                                {
+                                    r = g = b = raw[sIdx];
+                                }
+                                int dIdx = dstRow + x * bpp;
+                                dst[dIdx] = b; dst[dIdx + 1] = g; dst[dIdx + 2] = r;
+                                if (hasAlpha) dst[dIdx + 3] = alpha[px];
+                            }
+                        }
+                    }
+                    Marshal.Copy(dst, 0, bd.Scan0, dst.Length);
+                }
+                finally
+                {
+                    bmp.UnlockBits(bd);
+                }
+
+                outPath = Path.Combine(outputDir, baseName + "_" + num + ".png");
+                bmp.Save(outPath, ImageFormat.Png);
+                return true;
+            }
         }
 
         static PdfDict CloneDictShallow(PdfDict src)
@@ -1527,14 +1840,16 @@ namespace GambarKePdf
     {
         static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
 
-        static byte[] EncodeRotatedJpeg(Bitmap src, int rotation, double cropL, double cropT, double cropR, double cropB, int quality, out int pw, out int ph)
+        static byte[] EncodeRotatedJpeg(Bitmap src, int rotation, double cropL, double cropT, double cropR, double cropB, int quality, bool grayscale, out int pw, out int ph)
         {
             using (Bitmap rot = ImageUtil.Rotate(src, rotation))
-            using (Bitmap bmp = ImageUtil.CropNormalized(rot, cropL, cropT, cropR, cropB))
+            using (Bitmap cropped = ImageUtil.CropNormalized(rot, cropL, cropT, cropR, cropB))
+            using (Bitmap bmp = grayscale ? ImageUtil.ToGrayscale(cropped) : null)
             {
-                pw = bmp.Width;
-                ph = bmp.Height;
-                return ImageUtil.EncodeJpeg(bmp, quality);
+                Bitmap finalBmp = bmp ?? cropped;
+                pw = finalBmp.Width;
+                ph = finalBmp.Height;
+                return ImageUtil.EncodeJpeg(finalBmp, quality);
             }
         }
 
@@ -1825,16 +2140,17 @@ namespace GambarKePdf
 
                     if (spec.IsPdf)
                     {
-                        if (st.CompressPdf)
+                        if (st.CompressPdf || st.Grayscale || (st.FlattenPdf && st.FlattenRaster))
                         {
                             try
                             {
-                                using (Bitmap raw = PdfRasterizer.TryRenderPage(spec.Path, spec.PdfPageIndex, spec.WidthPt, spec.HeightPt, st.MaxPixels, false))
+                                int renderMax = (st.FlattenPdf && !st.CompressPdf) ? Math.Max(st.MaxPixels, 2400) : st.MaxPixels;
+                                using (Bitmap raw = PdfRasterizer.TryRenderPage(spec.Path, spec.PdfPageIndex, spec.WidthPt, spec.HeightPt, renderMax, false))
                                 {
                                     if (raw != null)
                                     {
                                         int pw, ph;
-                                        byte[] jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, out pw, out ph);
+                                        byte[] jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, st.Grayscale, out pw, out ph);
                                         double pwPt = spec.WidthPt > 0 ? spec.WidthPt : (pw * 72.0 / 96.0);
                                         double phPt = spec.HeightPt > 0 ? spec.HeightPt : (ph * 72.0 / 96.0);
                                         if (spec.Rotation == 90 || spec.Rotation == 270) { double t = pwPt; pwPt = phPt; phPt = t; }
@@ -1865,7 +2181,7 @@ namespace GambarKePdf
                         int ow, oh, pw, ph;
                         byte[] jpg;
                         using (Bitmap raw = ImageUtil.Load(spec.Path, st.MaxPixels, out ow, out oh))
-                            jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, out pw, out ph);
+                            jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, st.Grayscale, out pw, out ph);
                         double scImg = 842.0 / Math.Max(pw, ph);
                         bx2 = pw * scImg; by2 = ph * scImg;
                         formId = WriteImageAsFormXObject(fs, offs, jpg, pw, ph, bx2, by2);
@@ -2058,16 +2374,17 @@ namespace GambarKePdf
                         if (spec.IsPdf)
                         {
                             int pid = -1;
-                            if (st.CompressPdf)
+                            if (st.CompressPdf || st.Grayscale || (st.FlattenPdf && st.FlattenRaster))
                             {
                                 try
                                 {
-                                    using (Bitmap raw = PdfRasterizer.TryRenderPage(spec.Path, spec.PdfPageIndex, spec.WidthPt, spec.HeightPt, st.MaxPixels, false))
+                                    int renderMax = (st.FlattenPdf && !st.CompressPdf) ? Math.Max(st.MaxPixels, 2400) : st.MaxPixels;
+                                    using (Bitmap raw = PdfRasterizer.TryRenderPage(spec.Path, spec.PdfPageIndex, spec.WidthPt, spec.HeightPt, renderMax, false))
                                     {
                                         if (raw != null)
                                         {
                                             int pw, ph;
-                                            byte[] jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, out pw, out ph);
+                                            byte[] jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, st.Grayscale, out pw, out ph);
                                             double pageW = spec.WidthPt > 0 ? spec.WidthPt : (pw * 72.0 / 96.0);
                                             double pageH = spec.HeightPt > 0 ? spec.HeightPt : (ph * 72.0 / 96.0);
                                             if (spec.Rotation == 90 || spec.Rotation == 270) { double t = pageW; pageW = pageH; pageH = t; }
@@ -2088,7 +2405,7 @@ namespace GambarKePdf
                                     pdfCache[spec.Path] = reader;
                                     pdfObjMaps[spec.Path] = new Dictionary<int, int>();
                                 }
-                                pid = reader.CopyPageTo(spec.PdfPageIndex, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, overlay, pnText, fs, offs, pdfObjMaps[spec.Path]);
+                                pid = reader.CopyPageTo(spec.PdfPageIndex, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, overlay, pnText, st.FlattenPdf && !st.FlattenRaster, fs, offs, pdfObjMaps[spec.Path]);
                             }
                             pageIds.Add(pid);
                         }
@@ -2097,7 +2414,7 @@ namespace GambarKePdf
                             int ow, oh, pw, ph;
                             byte[] jpg;
                             using (Bitmap raw = ImageUtil.Load(spec.Path, st.MaxPixels, out ow, out oh))
-                                jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, out pw, out ph);
+                                jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, st.Grayscale, out pw, out ph);
 
                             double pageW, pageH, x, y, dw, dh;
                             if (st.PageMode == 2)
@@ -2491,6 +2808,43 @@ namespace GambarKePdf
                 if (progress != null) progress(i + 1);
             }
             return created;
+        }
+    }
+
+    public class ExtractImagesResult
+    {
+        public List<string> Files = new List<string>();
+        public int Skipped;
+    }
+
+    public static class PdfImageExtractor
+    {
+        public static ExtractImagesResult ExtractFromPdfs(
+            IList<KeyValuePair<string, List<int>>> pdfTargets,
+            string outputDir,
+            Action<int> progress)
+        {
+            if (pdfTargets == null || pdfTargets.Count == 0)
+                throw new InvalidOperationException("Tidak ada file PDF untuk diekstrak.");
+
+            Directory.CreateDirectory(outputDir);
+            ExtractImagesResult res = new ExtractImagesResult();
+            int donePages = 0;
+
+            for (int i = 0; i < pdfTargets.Count; i++)
+            {
+                string pdfPath = pdfTargets[i].Key;
+                List<int> pageIndices = pdfTargets[i].Value;
+                string baseName = PdfSplitter.SanitizeFileName(Path.GetFileNameWithoutExtension(pdfPath), "Gambar");
+                PdfReader reader = new PdfReader(pdfPath);
+                HashSet<int> visited = new HashSet<int>();
+                reader.ExtractImages(pageIndices, outputDir, baseName, res.Files, ref res.Skipped, visited, delegate
+                {
+                    donePages++;
+                    if (progress != null) progress(donePages);
+                });
+            }
+            return res;
         }
     }
 }
