@@ -73,10 +73,12 @@ namespace GambarKePdf
         PictureBox pic;
         Label info, hint;
         ToolStrip tools;
-        ToolStripButton btnPageNum, btnWatermark;
+        ToolStripButton btnPageNum, btnWatermark, btnMetadata, btnNup;
         ComboBox cbPage, cbMargin, cbQuality;
         PageNumberSettings pageNumbers = new PageNumberSettings();
         WatermarkSettings watermark = new WatermarkSettings();
+        PdfMetadata metadata = new PdfMetadata();
+        MultiPageLayoutSettings multiPage = new MultiPageLayoutSettings();
         Button btnSave;
         Panel bottom;
         StatusStrip status;
@@ -275,6 +277,10 @@ namespace GambarKePdf
             tools.Items.Add(btnPageNum);
             btnWatermark = MakeButton("Watermark...", "Atur watermark teks atau gambar saat menyimpan PDF", delegate { ConfigureWatermark(); });
             tools.Items.Add(btnWatermark);
+            btnMetadata = MakeButton("Metadata...", "Baca dan ubah metadata /Info PDF (Judul, Penulis, Subjek, Kata Kunci)", delegate { ConfigureMetadata(); });
+            tools.Items.Add(btnMetadata);
+            btnNup = MakeButton("Tata Letak N-up...", "Gabungkan beberapa halaman menjadi 1 lembar (2-up, 4-up, 6-up, 9-up, 16-up)", delegate { ConfigureMultiPageLayout(); });
+            tools.Items.Add(btnNup);
 
             // ---- status
             status = new StatusStrip();
@@ -348,11 +354,15 @@ namespace GambarKePdf
                 btnPageNum.Text = pageNumbers.Enabled ? "No. Halaman (Aktif)..." : "No. Halaman...";
             if (btnWatermark != null)
                 btnWatermark.Text = watermark.Enabled ? "Watermark (Aktif)..." : "Watermark...";
+            if (btnMetadata != null)
+                btnMetadata.Text = metadata.Enabled ? "Metadata (Aktif)..." : "Metadata...";
+            if (btnNup != null)
+                btnNup.Text = multiPage.Enabled ? "N-up (" + multiPage.PagesPerSheet + ")..." : "Tata Letak N-up...";
             foreach (ToolStripItem t in tools.Items)
             {
                 ToolStripButton b = t as ToolStripButton;
                 if (b == null || b.Text == "Tambah File") continue;
-                b.Enabled = (b.Text == "Kosongkan" || b.Text == "Pisah PDF..." || b.Text == "Ekspor Gambar..." || b == btnPageNum || b == btnWatermark) ? has : sel;
+                b.Enabled = (b.Text == "Kosongkan" || b.Text == "Pisah PDF..." || b.Text == "Ekspor Gambar..." || b == btnPageNum || b == btnWatermark || b == btnMetadata || b == btnNup) ? has : sel;
             }
             btnSave.Enabled = has;
             btnSave.BackColor = has ? Color.FromArgb(0, 103, 192) : Color.FromArgb(160, 175, 190);
@@ -1092,6 +1102,8 @@ namespace GambarKePdf
             st.CompressPdf = q > 0;
             st.PageNumbers = pageNumbers.Enabled ? pageNumbers : null;
             st.Watermark = watermark.Enabled ? watermark : null;
+            st.Metadata = metadata.Enabled ? metadata : null;
+            st.MultiPageLayout = multiPage.Enabled ? multiPage : null;
         }
 
         void ConfigurePageNumbers()
@@ -1466,6 +1478,263 @@ namespace GambarKePdf
                 watermark.Tiled = chkTile.Checked;
                 watermark.Spacer = (int)numSpacer.Value;
                 watermark.TextColor = pickedColor;
+                UpdateState();
+            }
+        }
+
+        string FindTargetPdfPath()
+        {
+            foreach (int idx in SelectedIdx())
+                if (items[idx].IsPdf) return items[idx].Path;
+            foreach (Item it in items)
+                if (it.IsPdf) return it.Path;
+            return null;
+        }
+
+        void ConfigureMetadata()
+        {
+            if (busy) return;
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Metadata & Info PDF";
+                dlg.Font = Font;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.ClientSize = new Size(S(435), S(305));
+
+                CheckBox chkEnable = new CheckBox();
+                chkEnable.Text = "Sertakan metadata /Info saat menyimpan PDF";
+                chkEnable.Location = new Point(S(16), S(16));
+                chkEnable.AutoSize = true;
+                chkEnable.Checked = metadata.Enabled;
+
+                Func<string, int, Label> addLbl = delegate(string txt, int y)
+                {
+                    Label l = new Label();
+                    l.Text = txt;
+                    l.Location = new Point(S(16), y + S(3));
+                    l.AutoSize = true;
+                    dlg.Controls.Add(l);
+                    return l;
+                };
+
+                addLbl("Judul (Title):", S(50));
+                TextBox txtTitle = new TextBox();
+                txtTitle.Location = new Point(S(145), S(47));
+                txtTitle.Width = S(270);
+                txtTitle.Text = metadata.Title ?? "";
+
+                addLbl("Penulis (Author):", S(84));
+                TextBox txtAuthor = new TextBox();
+                txtAuthor.Location = new Point(S(145), S(81));
+                txtAuthor.Width = S(270);
+                txtAuthor.Text = metadata.Author ?? "";
+
+                addLbl("Subjek (Subject):", S(118));
+                TextBox txtSubject = new TextBox();
+                txtSubject.Location = new Point(S(145), S(115));
+                txtSubject.Width = S(270);
+                txtSubject.Text = metadata.Subject ?? "";
+
+                addLbl("Kata Kunci (Keywords):", S(152));
+                TextBox txtKeywords = new TextBox();
+                txtKeywords.Location = new Point(S(145), S(149));
+                txtKeywords.Width = S(270);
+                txtKeywords.Text = metadata.Keywords ?? "";
+
+                Label lblInfo = new Label();
+                lblInfo.Location = new Point(S(16), S(188));
+                lblInfo.Size = new Size(S(399), S(48));
+                lblInfo.ForeColor = Color.DimGray;
+
+                string pdfPath = FindTargetPdfPath();
+                lblInfo.Text = pdfPath != null
+                    ? "PDF sumber: " + Path.GetFileName(pdfPath) + " (klik \"Baca dari PDF\" untuk memuat info)"
+                    : "Tidak ada file PDF di daftar. Isi field di atas untuk menulis metadata baru.";
+
+                Button btnRead = new Button();
+                btnRead.Text = "Baca dari PDF";
+                btnRead.Location = new Point(S(16), S(252));
+                btnRead.Size = new Size(S(105), S(28));
+                btnRead.Enabled = pdfPath != null;
+                btnRead.Click += delegate
+                {
+                    if (pdfPath == null) return;
+                    try
+                    {
+                        PdfDocInfo info = PdfReader.ReadInfo(pdfPath);
+                        txtTitle.Text = info.Title ?? "";
+                        txtAuthor.Text = info.Author ?? "";
+                        txtSubject.Text = info.Subject ?? "";
+                        txtKeywords.Text = info.Keywords ?? "";
+                        chkEnable.Checked = true;
+                        lblInfo.Text = "Halaman: " + info.PageCount +
+                            (string.IsNullOrEmpty(info.Creator) ? "" : "  |  Creator: " + info.Creator) +
+                            (string.IsNullOrEmpty(info.Producer) ? "" : "\nProducer: " + info.Producer);
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show(dlg, "Gagal membaca metadata PDF:\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                };
+
+                Button btnClear = new Button();
+                btnClear.Text = "Bersihkan";
+                btnClear.Location = new Point(S(127), S(252));
+                btnClear.Size = new Size(S(80), S(28));
+                btnClear.Click += delegate
+                {
+                    txtTitle.Text = "";
+                    txtAuthor.Text = "";
+                    txtSubject.Text = "";
+                    txtKeywords.Text = "";
+                };
+
+                Button btnOk = new Button();
+                btnOk.Text = "Simpan";
+                btnOk.DialogResult = DialogResult.OK;
+                btnOk.Location = new Point(S(249), S(252));
+                btnOk.Size = new Size(S(80), S(28));
+
+                Button btnCancel = new Button();
+                btnCancel.Text = "Batal";
+                btnCancel.DialogResult = DialogResult.Cancel;
+                btnCancel.Location = new Point(S(335), S(252));
+                btnCancel.Size = new Size(S(80), S(28));
+
+                Action syncEnabled = delegate
+                {
+                    bool on = chkEnable.Checked;
+                    txtTitle.Enabled = on;
+                    txtAuthor.Enabled = on;
+                    txtSubject.Enabled = on;
+                    txtKeywords.Enabled = on;
+                    btnClear.Enabled = on;
+                };
+                chkEnable.CheckedChanged += delegate { syncEnabled(); };
+                syncEnabled();
+
+                dlg.AcceptButton = btnOk;
+                dlg.CancelButton = btnCancel;
+                dlg.Controls.AddRange(new Control[]
+                {
+                    chkEnable, txtTitle, txtAuthor, txtSubject, txtKeywords,
+                    lblInfo, btnRead, btnClear, btnOk, btnCancel
+                });
+
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                metadata.Enabled = chkEnable.Checked;
+                metadata.Title = txtTitle.Text.Trim();
+                metadata.Author = txtAuthor.Text.Trim();
+                metadata.Subject = txtSubject.Text.Trim();
+                metadata.Keywords = txtKeywords.Text.Trim();
+                UpdateState();
+            }
+        }
+
+        void ConfigureMultiPageLayout()
+        {
+            if (busy) return;
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Tata Letak Multi-Halaman (N-up)";
+                dlg.Font = Font;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.ClientSize = new Size(S(410), S(230));
+
+                CheckBox chkEnable = new CheckBox();
+                chkEnable.Text = "Gabungkan beberapa halaman menjadi 1 lembar (N-up)";
+                chkEnable.Location = new Point(S(16), S(16));
+                chkEnable.AutoSize = true;
+                chkEnable.Checked = multiPage.Enabled;
+
+                Func<string, int, Label> addLbl = delegate(string txt, int y)
+                {
+                    Label l = new Label();
+                    l.Text = txt;
+                    l.Location = new Point(S(16), y + S(3));
+                    l.AutoSize = true;
+                    dlg.Controls.Add(l);
+                    return l;
+                };
+
+                addLbl("Halaman per lembar:", S(52));
+                int[] counts = new int[] { 2, 4, 6, 9, 16 };
+                ComboBox cbCount = new ComboBox();
+                cbCount.DropDownStyle = ComboBoxStyle.DropDownList;
+                cbCount.Items.AddRange(new string[]
+                {
+                    "2 halaman / lembar",
+                    "4 halaman / lembar (2x2)",
+                    "6 halaman / lembar",
+                    "9 halaman / lembar (3x3)",
+                    "16 halaman / lembar (4x4)"
+                });
+                int selIdx = Array.IndexOf(counts, multiPage.PagesPerSheet);
+                cbCount.SelectedIndex = selIdx >= 0 ? selIdx : 0;
+                cbCount.Location = new Point(S(165), S(49));
+                cbCount.Width = S(225);
+
+                addLbl("Orientasi lembar:", S(88));
+                ComboBox cbOrient = new ComboBox();
+                cbOrient.DropDownStyle = ComboBoxStyle.DropDownList;
+                cbOrient.Items.AddRange(new string[]
+                {
+                    "Otomatis (Landscape untuk 2 & 6)",
+                    "Portrait",
+                    "Landscape"
+                });
+                cbOrient.SelectedIndex = Math.Max(0, Math.Min(2, multiPage.Orientation));
+                cbOrient.Location = new Point(S(165), S(85));
+                cbOrient.Width = S(225);
+
+                CheckBox chkBorder = new CheckBox();
+                chkBorder.Text = "Gambar garis batas tipis di sekitar tiap halaman";
+                chkBorder.Location = new Point(S(16), S(126));
+                chkBorder.AutoSize = true;
+                chkBorder.Checked = multiPage.AddBorder;
+
+                Button btnOk = new Button();
+                btnOk.Text = "Simpan";
+                btnOk.DialogResult = DialogResult.OK;
+                btnOk.Location = new Point(S(224), S(178));
+                btnOk.Size = new Size(S(80), S(28));
+
+                Button btnCancel = new Button();
+                btnCancel.Text = "Batal";
+                btnCancel.DialogResult = DialogResult.Cancel;
+                btnCancel.Location = new Point(S(310), S(178));
+                btnCancel.Size = new Size(S(80), S(28));
+
+                Action syncEnabled = delegate
+                {
+                    bool on = chkEnable.Checked;
+                    cbCount.Enabled = on;
+                    cbOrient.Enabled = on;
+                    chkBorder.Enabled = on;
+                };
+                chkEnable.CheckedChanged += delegate { syncEnabled(); };
+                syncEnabled();
+
+                dlg.AcceptButton = btnOk;
+                dlg.CancelButton = btnCancel;
+                dlg.Controls.AddRange(new Control[]
+                {
+                    chkEnable, cbCount, cbOrient, chkBorder, btnOk, btnCancel
+                });
+
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                multiPage.Enabled = chkEnable.Checked;
+                multiPage.PagesPerSheet = counts[cbCount.SelectedIndex];
+                multiPage.Orientation = cbOrient.SelectedIndex;
+                multiPage.AddBorder = chkBorder.Checked;
                 UpdateState();
             }
         }
