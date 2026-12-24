@@ -7,6 +7,7 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using Windows.Data.Pdf;
@@ -24,6 +25,22 @@ namespace GambarKePdf
         public double HeightPt;
         public double CropLeft, CropTop, CropRight, CropBottom; // fraksi 0..1 dari tepi halaman
         public bool HasCrop { get { return CropLeft > 0 || CropTop > 0 || CropRight > 0 || CropBottom > 0; } }
+        public string Password; // kata sandi PDF sumber (jika terenkripsi)
+        public List<RedactionRect> Redactions; // area redaksi permanen (fraksi 0..1 setelah rotasi & crop)
+    }
+
+    public class RedactionRect
+    {
+        public double X;
+        public double Y;
+        public double W;
+        public double H;
+        public Color FillColor = Color.Black;
+
+        public RedactionRect Clone()
+        {
+            return new RedactionRect { X = X, Y = Y, W = W, H = H, FillColor = FillColor };
+        }
     }
 
     public class PdfPageInfo
@@ -105,6 +122,73 @@ namespace GambarKePdf
         public WatermarkSettings Watermark;
         public PdfMetadata Metadata;
         public MultiPageLayoutSettings MultiPageLayout;
+        public PdfSecuritySettings Security;
+    }
+
+    public class PdfPasswordException : InvalidOperationException
+    {
+        public string PdfPath { get; private set; }
+        public PdfPasswordException(string path, string message) : base(message) { PdfPath = path; }
+    }
+
+    public static class PdfPasswordCache
+    {
+        static readonly object sync = new object();
+        static readonly Dictionary<string, string> cache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        public static void Set(string path, string password)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            lock (sync)
+            {
+                if (password == null) cache.Remove(path);
+                else cache[path] = password;
+            }
+        }
+
+        public static string Get(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return null;
+            lock (sync)
+            {
+                string pwd;
+                return cache.TryGetValue(path, out pwd) ? pwd : null;
+            }
+        }
+
+        public static void Clear()
+        {
+            lock (sync) { cache.Clear(); }
+        }
+    }
+
+    public class PdfSecuritySettings
+    {
+        public bool Enabled;
+        public string UserPassword = "";
+        public string OwnerPassword = "";
+        public int EncryptionLevel; // 0 = AES-128 (V=4/R=4), 1 = AES-256 (V=5/R=6), 2 = RC4-128 (V=2/R=3)
+        public bool AllowPrint = true;
+        public bool AllowModify = true;
+        public bool AllowCopy = true;
+        public bool AllowAnnotations = true;
+        public bool AllowFillForms = true;
+        public bool AllowAssemble = true;
+
+        public int ComputePermissionsFlag()
+        {
+            unchecked
+            {
+                uint p = 0xFFFFF0C0u;
+                if (AllowPrint) p |= (1u << 2) | (1u << 11);
+                if (AllowModify) p |= (1u << 3);
+                if (AllowCopy) p |= (1u << 4) | (1u << 9);
+                if (AllowAnnotations) p |= (1u << 5);
+                if (AllowFillForms) p |= (1u << 8);
+                if (AllowAssemble) p |= (1u << 10);
+                return (int)p;
+            }
+        }
     }
 
     public static class ImageUtil
@@ -322,6 +406,28 @@ namespace GambarKePdf
             return dst;
         }
 
+        public static void ApplyRedactions(Bitmap bmp, IList<RedactionRect> redactions)
+        {
+            if (bmp == null || redactions == null || redactions.Count == 0) return;
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                for (int i = 0; i < redactions.Count; i++)
+                {
+                    RedactionRect r = redactions[i];
+                    if (r == null || r.W <= 0 || r.H <= 0) continue;
+                    int rx = Math.Max(0, (int)Math.Floor(r.X * bmp.Width));
+                    int ry = Math.Max(0, (int)Math.Floor(r.Y * bmp.Height));
+                    int rw = Math.Max(1, (int)Math.Ceiling((r.X + r.W) * bmp.Width) - rx);
+                    int rh = Math.Max(1, (int)Math.Ceiling((r.Y + r.H) * bmp.Height) - ry);
+                    if (rx + rw > bmp.Width) rw = bmp.Width - rx;
+                    if (ry + rh > bmp.Height) rh = bmp.Height - ry;
+                    if (rw <= 0 || rh <= 0) continue;
+                    using (SolidBrush br = new SolidBrush(r.FillColor.A == 0 ? Color.Black : Color.FromArgb(255, r.FillColor)))
+                        g.FillRectangle(br, rx, ry, rw, rh);
+                }
+            }
+        }
+
         /// <summary>Deteksi margin putih di sekeliling konten (port dari CropController Stirling-PDF).</summary>
         public static void DetectContentBounds(Bitmap bmp, out double left, out double top, out double right, out double bottom)
         {
@@ -421,27 +527,27 @@ namespace GambarKePdf
 
     abstract class PdfVal
     {
-        public abstract void WriteTo(Stream s, Func<int, int> remapRef);
+        public abstract void WriteTo(Stream s, Func<int, int> remapRef, Func<byte[], bool, byte[]> encrypt = null);
     }
 
     sealed class PdfNull : PdfVal
     {
         public static readonly PdfNull Instance = new PdfNull();
-        public override void WriteTo(Stream s, Func<int, int> remapRef) { PdfIO.W(s, "null"); }
+        public override void WriteTo(Stream s, Func<int, int> remapRef, Func<byte[], bool, byte[]> encrypt = null) { PdfIO.W(s, "null"); }
     }
 
     sealed class PdfBool : PdfVal
     {
         public readonly bool Value;
         public PdfBool(bool v) { Value = v; }
-        public override void WriteTo(Stream s, Func<int, int> remapRef) { PdfIO.W(s, Value ? "true" : "false"); }
+        public override void WriteTo(Stream s, Func<int, int> remapRef, Func<byte[], bool, byte[]> encrypt = null) { PdfIO.W(s, Value ? "true" : "false"); }
     }
 
     sealed class PdfInt : PdfVal
     {
         public readonly long Value;
         public PdfInt(long v) { Value = v; }
-        public override void WriteTo(Stream s, Func<int, int> remapRef) { PdfIO.W(s, Value.ToString(CultureInfo.InvariantCulture)); }
+        public override void WriteTo(Stream s, Func<int, int> remapRef, Func<byte[], bool, byte[]> encrypt = null) { PdfIO.W(s, Value.ToString(CultureInfo.InvariantCulture)); }
     }
 
     sealed class PdfReal : PdfVal
@@ -450,14 +556,14 @@ namespace GambarKePdf
         public readonly double Value;
         public PdfReal(double v) : this(v.ToString("0.####", CultureInfo.InvariantCulture), v) { }
         public PdfReal(string raw, double v) { Raw = raw; Value = v; }
-        public override void WriteTo(Stream s, Func<int, int> remapRef) { PdfIO.W(s, Raw); }
+        public override void WriteTo(Stream s, Func<int, int> remapRef, Func<byte[], bool, byte[]> encrypt = null) { PdfIO.W(s, Raw); }
     }
 
     sealed class PdfName : PdfVal
     {
         public readonly string Raw; // tanpa '/' di depan
         public PdfName(string raw) { Raw = raw; }
-        public override void WriteTo(Stream s, Func<int, int> remapRef) { PdfIO.W(s, "/" + Raw); }
+        public override void WriteTo(Stream s, Func<int, int> remapRef, Func<byte[], bool, byte[]> encrypt = null) { PdfIO.W(s, "/" + Raw); }
     }
 
     sealed class PdfString : PdfVal
@@ -465,8 +571,16 @@ namespace GambarKePdf
         public readonly byte[] RawBytes;
         public readonly bool IsHex;
         public PdfString(byte[] rawBytes, bool isHex) { RawBytes = rawBytes; IsHex = isHex; }
-        public override void WriteTo(Stream s, Func<int, int> remapRef)
+        public override void WriteTo(Stream s, Func<int, int> remapRef, Func<byte[], bool, byte[]> encrypt = null)
         {
+            if (encrypt != null)
+            {
+                byte[] enc = encrypt(GetRawDecodedBytes(), false);
+                s.WriteByte((byte)'<');
+                PdfIO.W(s, PdfSecurityHandler.ToHex(enc));
+                s.WriteByte((byte)'>');
+                return;
+            }
             s.WriteByte((byte)(IsHex ? '<' : '('));
             if (RawBytes.Length > 0) s.Write(RawBytes, 0, RawBytes.Length);
             s.WriteByte((byte)(IsHex ? '>' : ')'));
@@ -543,7 +657,7 @@ namespace GambarKePdf
         public readonly int ObjNum;
         public readonly int Gen;
         public PdfRef(int objNum, int gen) { ObjNum = objNum; Gen = gen; }
-        public override void WriteTo(Stream s, Func<int, int> remapRef)
+        public override void WriteTo(Stream s, Func<int, int> remapRef, Func<byte[], bool, byte[]> encrypt = null)
         {
             int mapped = remapRef != null ? remapRef(ObjNum) : ObjNum;
             PdfIO.W(s, mapped + " 0 R");
@@ -554,19 +668,19 @@ namespace GambarKePdf
     {
         public readonly int ObjNum;
         public PdfRawRef(int objNum) { ObjNum = objNum; }
-        public override void WriteTo(Stream s, Func<int, int> remapRef) { PdfIO.W(s, ObjNum + " 0 R"); }
+        public override void WriteTo(Stream s, Func<int, int> remapRef, Func<byte[], bool, byte[]> encrypt = null) { PdfIO.W(s, ObjNum + " 0 R"); }
     }
 
     sealed class PdfArray : PdfVal
     {
         public readonly List<PdfVal> Items = new List<PdfVal>();
-        public override void WriteTo(Stream s, Func<int, int> remapRef)
+        public override void WriteTo(Stream s, Func<int, int> remapRef, Func<byte[], bool, byte[]> encrypt = null)
         {
             s.WriteByte((byte)'[');
             for (int i = 0; i < Items.Count; i++)
             {
                 if (i > 0) s.WriteByte((byte)' ');
-                Items[i].WriteTo(s, remapRef);
+                Items[i].WriteTo(s, remapRef, encrypt);
             }
             s.WriteByte((byte)']');
         }
@@ -600,13 +714,13 @@ namespace GambarKePdf
                 if (Entries[i].Key == key) Entries.RemoveAt(i);
         }
 
-        public override void WriteTo(Stream s, Func<int, int> remapRef)
+        public override void WriteTo(Stream s, Func<int, int> remapRef, Func<byte[], bool, byte[]> encrypt = null)
         {
             PdfIO.W(s, "<<");
             for (int i = 0; i < Entries.Count; i++)
             {
                 PdfIO.W(s, " /" + Entries[i].Key + " ");
-                Entries[i].Value.WriteTo(s, remapRef);
+                Entries[i].Value.WriteTo(s, remapRef, encrypt);
             }
             PdfIO.W(s, " >>");
         }
@@ -617,18 +731,19 @@ namespace GambarKePdf
         public readonly PdfDict Dict;
         public readonly byte[] Data;
         public PdfStream(PdfDict dict, byte[] data) { Dict = dict; Data = data; }
-        public override void WriteTo(Stream s, Func<int, int> remapRef)
+        public override void WriteTo(Stream s, Func<int, int> remapRef, Func<byte[], bool, byte[]> encrypt = null)
         {
+            byte[] outData = encrypt != null ? encrypt(Data, true) : Data;
             PdfDict outDict = new PdfDict();
             foreach (KeyValuePair<string, PdfVal> kv in Dict.Entries)
             {
                 if (kv.Key == "Length") continue;
                 outDict.Entries.Add(kv);
             }
-            outDict.Set("Length", new PdfInt(Data.Length));
-            outDict.WriteTo(s, remapRef);
+            outDict.Set("Length", new PdfInt(outData.Length));
+            outDict.WriteTo(s, remapRef, encrypt);
             PdfIO.W(s, "\nstream\n");
-            if (Data.Length > 0) s.Write(Data, 0, Data.Length);
+            if (outData.Length > 0) s.Write(outData, 0, outData.Length);
             PdfIO.W(s, "\nendstream");
         }
     }
@@ -639,6 +754,604 @@ namespace GambarKePdf
         {
             byte[] b = Encoding.ASCII.GetBytes(text);
             s.Write(b, 0, b.Length);
+        }
+    }
+
+    sealed class PdfSecurityHandler
+    {
+        static readonly byte[] Padding = new byte[]
+        {
+            0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41,
+            0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+            0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80,
+            0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A
+        };
+
+        const int CryptNone = 0;
+        const int CryptRc4 = 1;
+        const int CryptAes128 = 2;
+        const int CryptAes256 = 3;
+
+        public int V;
+        public int R;
+        public int P;
+        public int KeyLenBytes;
+        public bool EncryptMetadata = true;
+        public byte[] FileKey;
+        public byte[] Id0;
+        public byte[] O;
+        public byte[] U;
+        public byte[] OE;
+        public byte[] UE;
+        public byte[] Perms;
+        public int StmMode;
+        public int StrMode;
+
+        public static PdfSecurityHandler FromEncryptDict(PdfDict d, byte[] id0, Func<PdfVal, PdfVal> resolve, string[] candidatePasswords, string pdfPath)
+        {
+            PdfName filter = resolve(d.Get("Filter")) as PdfName;
+            if (filter != null && filter.Raw != "Standard")
+                throw new InvalidOperationException("Handler keamanan PDF tidak didukung: /" + filter.Raw);
+
+            PdfInt vVal = resolve(d.Get("V")) as PdfInt;
+            PdfInt rVal = resolve(d.Get("R")) as PdfInt;
+            PdfInt pVal = resolve(d.Get("P")) as PdfInt;
+            if (vVal == null || rVal == null || pVal == null)
+                throw new InvalidOperationException("Kamus /Encrypt PDF tidak lengkap.");
+
+            PdfSecurityHandler h = new PdfSecurityHandler();
+            h.V = (int)vVal.Value;
+            h.R = (int)rVal.Value;
+            h.P = (int)pVal.Value;
+            h.Id0 = id0 ?? new byte[0];
+
+            PdfBool em = resolve(d.Get("EncryptMetadata")) as PdfBool;
+            if (em != null) h.EncryptMetadata = em.Value;
+
+            PdfInt lenVal = resolve(d.Get("Length")) as PdfInt;
+            int bitLen = lenVal != null ? (int)lenVal.Value : (h.V == 1 ? 40 : (h.V == 5 ? 256 : 128));
+            if (h.V == 5) bitLen = 256;
+            h.KeyLenBytes = Math.Max(5, bitLen / 8);
+
+            PdfString oStr = resolve(d.Get("O")) as PdfString;
+            PdfString uStr = resolve(d.Get("U")) as PdfString;
+            h.O = oStr != null ? oStr.GetRawDecodedBytes() : new byte[0];
+            h.U = uStr != null ? uStr.GetRawDecodedBytes() : new byte[0];
+
+            if (h.V == 5)
+            {
+                PdfString oeStr = resolve(d.Get("OE")) as PdfString;
+                PdfString ueStr = resolve(d.Get("UE")) as PdfString;
+                h.OE = oeStr != null ? oeStr.GetRawDecodedBytes() : new byte[0];
+                h.UE = ueStr != null ? ueStr.GetRawDecodedBytes() : new byte[0];
+            }
+
+            if (h.V <= 3)
+            {
+                h.StmMode = CryptRc4;
+                h.StrMode = CryptRc4;
+            }
+            else
+            {
+                PdfDict cf = resolve(d.Get("CF")) as PdfDict;
+                string stmF = (resolve(d.Get("StmF")) as PdfName) != null ? ((PdfName)resolve(d.Get("StmF"))).Raw : "Identity";
+                string strF = (resolve(d.Get("StrF")) as PdfName) != null ? ((PdfName)resolve(d.Get("StrF"))).Raw : "Identity";
+                h.StmMode = ResolveCryptMode(cf, stmF, resolve, h.V);
+                h.StrMode = ResolveCryptMode(cf, strF, resolve, h.V);
+            }
+
+            if (candidatePasswords != null)
+            {
+                for (int i = 0; i < candidatePasswords.Length; i++)
+                {
+                    if (candidatePasswords[i] == null) continue;
+                    if (h.Authenticate(candidatePasswords[i])) return h;
+                }
+            }
+            throw new PdfPasswordException(pdfPath, "PDF dilindungi kata sandi atau kata sandi salah.");
+        }
+
+        static int ResolveCryptMode(PdfDict cf, string name, Func<PdfVal, PdfVal> resolve, int v)
+        {
+            if (string.IsNullOrEmpty(name) || name == "Identity") return CryptNone;
+            if (cf != null)
+            {
+                PdfDict entry = resolve(cf.Get(name)) as PdfDict;
+                if (entry != null)
+                {
+                    PdfName cfm = resolve(entry.Get("CFM")) as PdfName;
+                    if (cfm != null)
+                    {
+                        if (cfm.Raw == "None") return CryptNone;
+                        if (cfm.Raw == "V2") return CryptRc4;
+                        if (cfm.Raw == "AESV2") return CryptAes128;
+                        if (cfm.Raw == "AESV3") return CryptAes256;
+                    }
+                }
+            }
+            return v >= 5 ? CryptAes256 : CryptAes128;
+        }
+
+        bool Authenticate(string password)
+        {
+            if (V == 5) return AuthenticateV5(password);
+            byte[] key = TryUserPasswordLegacy(password);
+            if (key != null) { FileKey = key; return true; }
+            key = TryOwnerPasswordLegacy(password);
+            if (key != null) { FileKey = key; return true; }
+            return false;
+        }
+
+        static byte[] PadPwdLegacy(string password)
+        {
+            byte[] raw = Encoding.GetEncoding(28591).GetBytes(password ?? "");
+            byte[] res = new byte[32];
+            int copy = Math.Min(32, raw.Length);
+            if (copy > 0) Buffer.BlockCopy(raw, 0, res, 0, copy);
+            if (copy < 32) Buffer.BlockCopy(Padding, 0, res, copy, 32 - copy);
+            return res;
+        }
+
+        byte[] ComputeKeyLegacy(byte[] paddedUserPwd)
+        {
+            using (MD5 md5 = MD5.Create())
+            {
+                md5.TransformBlock(paddedUserPwd, 0, 32, null, 0);
+                md5.TransformBlock(O, 0, Math.Min(32, O.Length), null, 0);
+                byte[] pBytes = new byte[4]
+                {
+                    (byte)(P & 0xFF),
+                    (byte)((P >> 8) & 0xFF),
+                    (byte)((P >> 16) & 0xFF),
+                    (byte)((P >> 24) & 0xFF)
+                };
+                md5.TransformBlock(pBytes, 0, 4, null, 0);
+                if (Id0 != null && Id0.Length > 0)
+                    md5.TransformBlock(Id0, 0, Id0.Length, null, 0);
+                if (R >= 4 && !EncryptMetadata)
+                {
+                    byte[] ff = new byte[] { 0xFF, 0xFF, 0xFF, 0xFF };
+                    md5.TransformBlock(ff, 0, 4, null, 0);
+                }
+                md5.TransformFinalBlock(new byte[0], 0, 0);
+                byte[] digest = md5.Hash;
+                if (R >= 3)
+                {
+                    md5.Initialize();
+                    for (int i = 0; i < 50; i++)
+                    {
+                        byte[] sub = new byte[KeyLenBytes];
+                        Buffer.BlockCopy(digest, 0, sub, 0, KeyLenBytes);
+                        digest = md5.ComputeHash(sub);
+                    }
+                }
+                byte[] key = new byte[KeyLenBytes];
+                Buffer.BlockCopy(digest, 0, key, 0, KeyLenBytes);
+                return key;
+            }
+        }
+
+        byte[] ComputeULegacy(byte[] fileKey, byte[] salt16)
+        {
+            if (R == 2) return Rc4(fileKey, Padding);
+            byte[] hash;
+            using (MD5 md5 = MD5.Create())
+            {
+                md5.TransformBlock(Padding, 0, 32, null, 0);
+                if (Id0 != null && Id0.Length > 0)
+                    md5.TransformBlock(Id0, 0, Id0.Length, null, 0);
+                md5.TransformFinalBlock(new byte[0], 0, 0);
+                hash = md5.Hash;
+            }
+            byte[] cur = Rc4(fileKey, hash);
+            byte[] tmpKey = new byte[fileKey.Length];
+            for (int i = 1; i <= 19; i++)
+            {
+                for (int k = 0; k < fileKey.Length; k++) tmpKey[k] = (byte)(fileKey[k] ^ i);
+                cur = Rc4(tmpKey, cur);
+            }
+            byte[] u = new byte[32];
+            Buffer.BlockCopy(cur, 0, u, 0, 16);
+            if (salt16 != null && salt16.Length >= 16) Buffer.BlockCopy(salt16, 0, u, 16, 16);
+            return u;
+        }
+
+        byte[] TryUserPasswordLegacy(string password)
+        {
+            if (U.Length < 16) return null;
+            byte[] key = ComputeKeyLegacy(PadPwdLegacy(password));
+            byte[] expected = ComputeULegacy(key, null);
+            int cmpLen = R == 2 ? 32 : 16;
+            if (U.Length < cmpLen) return null;
+            for (int i = 0; i < cmpLen; i++)
+                if (expected[i] != U[i]) return null;
+            return key;
+        }
+
+        byte[] TryOwnerPasswordLegacy(string password)
+        {
+            if (O.Length < 32) return null;
+            byte[] paddedOwner = PadPwdLegacy(password);
+            byte[] digest;
+            using (MD5 md5 = MD5.Create())
+            {
+                digest = md5.ComputeHash(paddedOwner);
+                if (R >= 3)
+                {
+                    for (int i = 0; i < 50; i++)
+                        digest = md5.ComputeHash(digest);
+                }
+            }
+            byte[] key = new byte[KeyLenBytes];
+            Buffer.BlockCopy(digest, 0, key, 0, KeyLenBytes);
+            byte[] cur = new byte[32];
+            Buffer.BlockCopy(O, 0, cur, 0, 32);
+            if (R == 2)
+            {
+                cur = Rc4(key, cur);
+            }
+            else
+            {
+                byte[] tmpKey = new byte[KeyLenBytes];
+                for (int i = 19; i >= 0; i--)
+                {
+                    for (int k = 0; k < KeyLenBytes; k++) tmpKey[k] = (byte)(key[k] ^ i);
+                    cur = Rc4(tmpKey, cur);
+                }
+            }
+            byte[] fk = ComputeKeyLegacy(cur);
+            byte[] expected = ComputeULegacy(fk, null);
+            int cmpLen = R == 2 ? 32 : 16;
+            if (U.Length < cmpLen) return null;
+            for (int i = 0; i < cmpLen; i++)
+                if (expected[i] != U[i]) return null;
+            return fk;
+        }
+
+        static byte[] Utf8Max127(string s)
+        {
+            byte[] raw = Encoding.UTF8.GetBytes(s ?? "");
+            if (raw.Length <= 127) return raw;
+            byte[] t = new byte[127];
+            Buffer.BlockCopy(raw, 0, t, 0, 127);
+            return t;
+        }
+
+        static byte[] HashV5(int r, byte[] pwd, byte[] salt8, byte[] u48)
+        {
+            byte[] k;
+            using (SHA256 sha = SHA256.Create())
+            {
+                sha.TransformBlock(pwd, 0, pwd.Length, null, 0);
+                sha.TransformBlock(salt8, 0, salt8.Length, null, 0);
+                if (u48 != null && u48.Length > 0) sha.TransformBlock(u48, 0, u48.Length, null, 0);
+                sha.TransformFinalBlock(new byte[0], 0, 0);
+                k = sha.Hash;
+            }
+            if (r < 6) return k;
+
+            int uLen = u48 != null ? u48.Length : 0;
+            for (int round = 0; ; )
+            {
+                int unitLen = pwd.Length + k.Length + uLen;
+                byte[] k1 = new byte[unitLen * 64];
+                for (int i = 0; i < 64; i++)
+                {
+                    int off = i * unitLen;
+                    Buffer.BlockCopy(pwd, 0, k1, off, pwd.Length);
+                    Buffer.BlockCopy(k, 0, k1, off + pwd.Length, k.Length);
+                    if (uLen > 0) Buffer.BlockCopy(u48, 0, k1, off + pwd.Length + k.Length, uLen);
+                }
+
+                byte[] aesKey = new byte[16];
+                byte[] aesIv = new byte[16];
+                Buffer.BlockCopy(k, 0, aesKey, 0, 16);
+                Buffer.BlockCopy(k, 16, aesIv, 0, 16);
+                byte[] e;
+                using (Aes aes = Aes.Create())
+                {
+                    aes.Key = aesKey;
+                    aes.IV = aesIv;
+                    aes.Mode = CipherMode.CBC;
+                    aes.Padding = PaddingMode.None;
+                    using (ICryptoTransform enc = aes.CreateEncryptor())
+                        e = enc.TransformFinalBlock(k1, 0, k1.Length);
+                }
+
+                int rem = 0;
+                for (int i = 0; i < 16; i++) rem = (rem * 256 + e[i]) % 3;
+                if (rem == 0) using (SHA256 s = SHA256.Create()) k = s.ComputeHash(e);
+                else if (rem == 1) using (SHA384 s = SHA384.Create()) k = s.ComputeHash(e);
+                else using (SHA512 s = SHA512.Create()) k = s.ComputeHash(e);
+
+                round++;
+                if (round >= 64 && e[e.Length - 1] <= round - 32) break;
+            }
+            byte[] res = new byte[32];
+            Buffer.BlockCopy(k, 0, res, 0, 32);
+            return res;
+        }
+
+        bool AuthenticateV5(string password)
+        {
+            if (U.Length < 48 || UE.Length < 32) return false;
+            byte[] pwd = Utf8Max127(password);
+
+            byte[] uValSalt = new byte[8];
+            byte[] uKeySalt = new byte[8];
+            Buffer.BlockCopy(U, 32, uValSalt, 0, 8);
+            Buffer.BlockCopy(U, 40, uKeySalt, 0, 8);
+
+            byte[] uHash = HashV5(R, pwd, uValSalt, null);
+            bool uMatch = true;
+            for (int i = 0; i < 32; i++) if (uHash[i] != U[i]) { uMatch = false; break; }
+            if (uMatch)
+            {
+                byte[] kKey = HashV5(R, pwd, uKeySalt, null);
+                FileKey = AesCbcNoPad(kKey, new byte[16], UE, false);
+                return true;
+            }
+
+            if (O.Length < 48 || OE.Length < 32) return false;
+            byte[] u48 = new byte[48];
+            Buffer.BlockCopy(U, 0, u48, 0, 48);
+            byte[] oValSalt = new byte[8];
+            byte[] oKeySalt = new byte[8];
+            Buffer.BlockCopy(O, 32, oValSalt, 0, 8);
+            Buffer.BlockCopy(O, 40, oKeySalt, 0, 8);
+
+            byte[] oHash = HashV5(R, pwd, oValSalt, u48);
+            bool oMatch = true;
+            for (int i = 0; i < 32; i++) if (oHash[i] != O[i]) { oMatch = false; break; }
+            if (oMatch)
+            {
+                byte[] kKey = HashV5(R, pwd, oKeySalt, u48);
+                FileKey = AesCbcNoPad(kKey, new byte[16], OE, false);
+                return true;
+            }
+            return false;
+        }
+
+        public static PdfSecurityHandler CreateForEncryption(PdfSecuritySettings st, byte[] id0)
+        {
+            PdfSecurityHandler h = new PdfSecurityHandler();
+            h.Id0 = id0;
+            h.P = st.ComputePermissionsFlag();
+            h.EncryptMetadata = true;
+
+            string userPwd = st.UserPassword ?? "";
+            string ownerPwd = !string.IsNullOrEmpty(st.OwnerPassword) ? st.OwnerPassword : (!string.IsNullOrEmpty(userPwd) ? userPwd : Guid.NewGuid().ToString("N"));
+
+            if (st.EncryptionLevel == 1)
+            {
+                // AES-256 (V=5, R=6)
+                h.V = 5;
+                h.R = 6;
+                h.KeyLenBytes = 32;
+                h.StmMode = CryptAes256;
+                h.StrMode = CryptAes256;
+
+                h.FileKey = new byte[32];
+                byte[] uValSalt = new byte[8], uKeySalt = new byte[8], oValSalt = new byte[8], oKeySalt = new byte[8], permRand = new byte[4];
+                using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+                {
+                    rng.GetBytes(h.FileKey);
+                    rng.GetBytes(uValSalt);
+                    rng.GetBytes(uKeySalt);
+                    rng.GetBytes(oValSalt);
+                    rng.GetBytes(oKeySalt);
+                    rng.GetBytes(permRand);
+                }
+
+                byte[] uPwd = Utf8Max127(userPwd);
+                byte[] uHash = HashV5(6, uPwd, uValSalt, null);
+                h.U = new byte[48];
+                Buffer.BlockCopy(uHash, 0, h.U, 0, 32);
+                Buffer.BlockCopy(uValSalt, 0, h.U, 32, 8);
+                Buffer.BlockCopy(uKeySalt, 0, h.U, 40, 8);
+                byte[] uWrapKey = HashV5(6, uPwd, uKeySalt, null);
+                h.UE = AesCbcNoPad(uWrapKey, new byte[16], h.FileKey, true);
+
+                byte[] oPwd = Utf8Max127(ownerPwd);
+                byte[] oHash = HashV5(6, oPwd, oValSalt, h.U);
+                h.O = new byte[48];
+                Buffer.BlockCopy(oHash, 0, h.O, 0, 32);
+                Buffer.BlockCopy(oValSalt, 0, h.O, 32, 8);
+                Buffer.BlockCopy(oKeySalt, 0, h.O, 40, 8);
+                byte[] oWrapKey = HashV5(6, oPwd, oKeySalt, h.U);
+                h.OE = AesCbcNoPad(oWrapKey, new byte[16], h.FileKey, true);
+
+                byte[] permsPlain = new byte[16];
+                permsPlain[0] = (byte)(h.P & 0xFF);
+                permsPlain[1] = (byte)((h.P >> 8) & 0xFF);
+                permsPlain[2] = (byte)((h.P >> 16) & 0xFF);
+                permsPlain[3] = (byte)((h.P >> 24) & 0xFF);
+                permsPlain[4] = 0xFF; permsPlain[5] = 0xFF; permsPlain[6] = 0xFF; permsPlain[7] = 0xFF;
+                permsPlain[8] = (byte)'T';
+                permsPlain[9] = (byte)'a'; permsPlain[10] = (byte)'d'; permsPlain[11] = (byte)'b';
+                Buffer.BlockCopy(permRand, 0, permsPlain, 12, 4);
+                using (Aes aes = Aes.Create())
+                {
+                    aes.Key = h.FileKey;
+                    aes.Mode = CipherMode.ECB;
+                    aes.Padding = PaddingMode.None;
+                    using (ICryptoTransform enc = aes.CreateEncryptor())
+                        h.Perms = enc.TransformFinalBlock(permsPlain, 0, 16);
+                }
+            }
+            else
+            {
+                // AES-128 (V=4, R=4) or RC4-128 (V=2, R=3)
+                bool isRc4 = st.EncryptionLevel == 2;
+                h.V = isRc4 ? 2 : 4;
+                h.R = isRc4 ? 3 : 4;
+                h.KeyLenBytes = 16;
+                h.StmMode = isRc4 ? CryptRc4 : CryptAes128;
+                h.StrMode = isRc4 ? CryptRc4 : CryptAes128;
+
+                byte[] paddedOwner = PadPwdLegacy(ownerPwd);
+                byte[] paddedUser = PadPwdLegacy(userPwd);
+                byte[] oKey;
+                using (MD5 md5 = MD5.Create())
+                {
+                    oKey = md5.ComputeHash(paddedOwner);
+                    for (int i = 0; i < 50; i++) oKey = md5.ComputeHash(oKey);
+                }
+                byte[] oCur = Rc4(oKey, paddedUser);
+                byte[] tmpKey = new byte[16];
+                for (int i = 1; i <= 19; i++)
+                {
+                    for (int k = 0; k < 16; k++) tmpKey[k] = (byte)(oKey[k] ^ i);
+                    oCur = Rc4(tmpKey, oCur);
+                }
+                h.O = oCur;
+
+                h.FileKey = h.ComputeKeyLegacy(paddedUser);
+                byte[] salt16 = new byte[16];
+                using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider()) rng.GetBytes(salt16);
+                h.U = h.ComputeULegacy(h.FileKey, salt16);
+            }
+            return h;
+        }
+
+        public string BuildEncryptDictString()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("<< /Filter /Standard /V ").Append(V).Append(" /R ").Append(R)
+              .Append(" /Length ").Append(KeyLenBytes * 8)
+              .Append(" /P ").Append(P)
+              .Append(" /O <").Append(ToHex(O)).Append(">")
+              .Append(" /U <").Append(ToHex(U)).Append(">");
+            if (V == 4)
+            {
+                sb.Append(" /CF << /StdCF << /AuthEvent /DocOpen /CFM /AESV2 /Length 16 >> >> /StmF /StdCF /StrF /StdCF");
+            }
+            else if (V == 5)
+            {
+                sb.Append(" /OE <").Append(ToHex(OE)).Append(">")
+                  .Append(" /UE <").Append(ToHex(UE)).Append(">")
+                  .Append(" /Perms <").Append(ToHex(Perms)).Append(">")
+                  .Append(" /CF << /StdCF << /AuthEvent /DocOpen /CFM /AESV3 /Length 32 >> >> /StmF /StdCF /StrF /StdCF");
+            }
+            sb.Append(" >>");
+            return sb.ToString();
+        }
+
+        public static string ToHex(byte[] b)
+        {
+            char[] c = new char[b.Length * 2];
+            const string hex = "0123456789ABCDEF";
+            for (int i = 0; i < b.Length; i++)
+            {
+                c[i * 2] = hex[b[i] >> 4];
+                c[i * 2 + 1] = hex[b[i] & 0x0F];
+            }
+            return new string(c);
+        }
+
+        byte[] DeriveObjectKey(int objNum, int genNum, bool isAes)
+        {
+            if (V == 5) return FileKey;
+            byte[] inp = new byte[KeyLenBytes + 5 + (isAes ? 4 : 0)];
+            Buffer.BlockCopy(FileKey, 0, inp, 0, KeyLenBytes);
+            inp[KeyLenBytes] = (byte)(objNum & 0xFF);
+            inp[KeyLenBytes + 1] = (byte)((objNum >> 8) & 0xFF);
+            inp[KeyLenBytes + 2] = (byte)((objNum >> 16) & 0xFF);
+            inp[KeyLenBytes + 3] = (byte)(genNum & 0xFF);
+            inp[KeyLenBytes + 4] = (byte)((genNum >> 8) & 0xFF);
+            if (isAes)
+            {
+                inp[KeyLenBytes + 5] = 0x73; // s
+                inp[KeyLenBytes + 6] = 0x41; // A
+                inp[KeyLenBytes + 7] = 0x6C; // l
+                inp[KeyLenBytes + 8] = 0x54; // T
+            }
+            byte[] hash;
+            using (MD5 md5 = MD5.Create()) hash = md5.ComputeHash(inp);
+            int kLen = Math.Min(KeyLenBytes + 5, 16);
+            byte[] res = new byte[kLen];
+            Buffer.BlockCopy(hash, 0, res, 0, kLen);
+            return res;
+        }
+
+        public byte[] EncryptData(byte[] plain, int objNum, int genNum, bool isStream)
+        {
+            int mode = isStream ? StmMode : StrMode;
+            if (mode == CryptNone) return plain;
+            if (mode == CryptRc4) return Rc4(DeriveObjectKey(objNum, genNum, false), plain);
+            byte[] key = DeriveObjectKey(objNum, genNum, true);
+            byte[] iv = new byte[16];
+            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider()) rng.GetBytes(iv);
+            using (Aes aes = Aes.Create())
+            {
+                aes.Key = key;
+                aes.IV = iv;
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.PKCS7;
+                using (ICryptoTransform enc = aes.CreateEncryptor())
+                {
+                    byte[] cipher = enc.TransformFinalBlock(plain, 0, plain.Length);
+                    byte[] res = new byte[16 + cipher.Length];
+                    Buffer.BlockCopy(iv, 0, res, 0, 16);
+                    Buffer.BlockCopy(cipher, 0, res, 16, cipher.Length);
+                    return res;
+                }
+            }
+        }
+
+        public byte[] DecryptData(byte[] cipher, int objNum, int genNum, bool isStream)
+        {
+            int mode = isStream ? StmMode : StrMode;
+            if (mode == CryptNone || cipher == null || cipher.Length == 0) return cipher;
+            if (mode == CryptRc4) return Rc4(DeriveObjectKey(objNum, genNum, false), cipher);
+            if (cipher.Length < 16) return new byte[0];
+            byte[] key = DeriveObjectKey(objNum, genNum, true);
+            byte[] iv = new byte[16];
+            Buffer.BlockCopy(cipher, 0, iv, 0, 16);
+            using (Aes aes = Aes.Create())
+            {
+                aes.Key = key;
+                aes.IV = iv;
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.PKCS7;
+                using (ICryptoTransform dec = aes.CreateDecryptor())
+                    return dec.TransformFinalBlock(cipher, 16, cipher.Length - 16);
+            }
+        }
+
+        static byte[] AesCbcNoPad(byte[] key, byte[] iv, byte[] data, bool encrypt)
+        {
+            using (Aes aes = Aes.Create())
+            {
+                aes.Key = key;
+                aes.IV = iv;
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.None;
+                using (ICryptoTransform t = encrypt ? aes.CreateEncryptor() : aes.CreateDecryptor())
+                    return t.TransformFinalBlock(data, 0, data.Length);
+            }
+        }
+
+        static byte[] Rc4(byte[] key, byte[] input)
+        {
+            byte[] s = new byte[256];
+            for (int i = 0; i < 256; i++) s[i] = (byte)i;
+            int j = 0;
+            for (int i = 0; i < 256; i++)
+            {
+                j = (j + s[i] + key[i % key.Length]) & 0xFF;
+                byte tmp = s[i]; s[i] = s[j]; s[j] = tmp;
+            }
+            byte[] output = new byte[input.Length];
+            int x = 0, y = 0;
+            for (int i = 0; i < input.Length; i++)
+            {
+                x = (x + 1) & 0xFF;
+                y = (y + s[x]) & 0xFF;
+                byte tmp = s[x]; s[x] = s[y]; s[y] = tmp;
+                output[i] = (byte)(input[i] ^ s[(s[x] + s[y]) & 0xFF]);
+            }
+            return output;
         }
     }
 
@@ -663,6 +1376,7 @@ namespace GambarKePdf
             public double HeightPt;
         }
 
+        readonly string filePath;
         readonly byte[] data;
         readonly Dictionary<int, XRefEntry> xref = new Dictionary<int, XRefEntry>();
         readonly Dictionary<int, PdfVal> objCache = new Dictionary<int, PdfVal>();
@@ -671,11 +1385,27 @@ namespace GambarKePdf
         int rootObjNum = -1;
         int infoObjNum = -1;
         PdfDict inlineInfoDict;
+        int encryptObjNum = -1;
+        PdfDict inlineEncryptDict;
+        byte[] trailerId0;
+        PdfSecurityHandler secHandler;
 
-        public PdfReader(string path)
+        public PdfReader(string path, string password = null)
         {
+            filePath = path;
             data = File.ReadAllBytes(path);
             ParseXRefChain();
+            if (encryptObjNum > 0 || inlineEncryptDict != null)
+            {
+                PdfDict encDict = encryptObjNum > 0 ? Resolve(GetObject(encryptObjNum)) as PdfDict : inlineEncryptDict;
+                if (encDict != null)
+                {
+                    string cached = PdfPasswordCache.Get(path);
+                    string[] candidates = new string[] { password, cached, "" };
+                    secHandler = PdfSecurityHandler.FromEncryptDict(encDict, trailerId0, Resolve, candidates, path);
+                    if (password != null) PdfPasswordCache.Set(path, password);
+                }
+            }
             if (rootObjNum < 0) throw new InvalidOperationException("Struktur Root PDF tidak ditemukan.");
             PdfDict catalog = Resolve(GetObject(rootObjNum)) as PdfDict;
             if (catalog == null) throw new InvalidOperationException("Catalog PDF tidak valid.");
@@ -684,9 +1414,9 @@ namespace GambarKePdf
             CollectPages(pagesRef.ObjNum, null, null, null, 0);
         }
 
-        public static PdfDocInfo ReadInfo(string path)
+        public static PdfDocInfo ReadInfo(string path, string password = null)
         {
-            PdfReader r = new PdfReader(path);
+            PdfReader r = new PdfReader(path, password);
             PdfDocInfo info = new PdfDocInfo();
             info.PageCount = r.pages.Count;
             for (int i = 0; i < r.pages.Count; i++)
@@ -782,8 +1512,21 @@ namespace GambarKePdf
 
         void ReadTrailerMeta(PdfDict d)
         {
-            if (d.ContainsKey("Encrypt"))
-                throw new InvalidOperationException("PDF terenkripsi / dilindungi kata sandi belum didukung.");
+            if (encryptObjNum < 0 && inlineEncryptDict == null)
+            {
+                PdfVal ev = d.Get("Encrypt");
+                if (ev is PdfRef) encryptObjNum = ((PdfRef)ev).ObjNum;
+                else if (ev is PdfDict) inlineEncryptDict = (PdfDict)ev;
+            }
+            if (trailerId0 == null)
+            {
+                PdfArray idArr = d.Get("ID") as PdfArray;
+                if (idArr != null && idArr.Items.Count > 0)
+                {
+                    PdfString id0 = idArr.Items[0] as PdfString;
+                    if (id0 != null) trailerId0 = id0.GetRawDecodedBytes();
+                }
+            }
             if (rootObjNum < 0)
             {
                 PdfRef rr = d.Get("Root") as PdfRef;
@@ -934,6 +1677,10 @@ namespace GambarKePdf
                     buf = outMs.ToArray();
                 }
             }
+            else if (filter == "Crypt")
+            {
+                // Sudah didekripsi oleh PdfSecurityHandler saat objek dibaca
+            }
             else if (!string.IsNullOrEmpty(filter))
             {
                 throw new InvalidOperationException("Filter stream PDF belum didukung: /" + filter);
@@ -1021,6 +1768,8 @@ namespace GambarKePdf
                 ReadToken(ref p); // gen
                 MatchKeyword(ref p, "obj");
                 val = ParseValue(ref p, data, true);
+                if (secHandler != null && objNum != encryptObjNum)
+                    val = DecryptVal(val, objNum, e.GenOrIndex);
             }
             else
             {
@@ -1028,6 +1777,41 @@ namespace GambarKePdf
             }
             objCache[objNum] = val;
             return val;
+        }
+
+        PdfVal DecryptVal(PdfVal v, int objNum, int genNum)
+        {
+            if (v is PdfString)
+            {
+                byte[] dec = secHandler.DecryptData(((PdfString)v).GetRawDecodedBytes(), objNum, genNum, false);
+                return new PdfString(Encoding.ASCII.GetBytes(PdfSecurityHandler.ToHex(dec)), true);
+            }
+            if (v is PdfArray)
+            {
+                PdfArray arr = (PdfArray)v;
+                for (int i = 0; i < arr.Items.Count; i++)
+                    arr.Items[i] = DecryptVal(arr.Items[i], objNum, genNum);
+                return arr;
+            }
+            if (v is PdfDict)
+            {
+                PdfDict d = (PdfDict)v;
+                for (int i = 0; i < d.Entries.Count; i++)
+                {
+                    PdfVal dv = DecryptVal(d.Entries[i].Value, objNum, genNum);
+                    d.Entries[i] = new KeyValuePair<string, PdfVal>(d.Entries[i].Key, dv);
+                }
+                return d;
+            }
+            if (v is PdfStream)
+            {
+                PdfStream stm = (PdfStream)v;
+                PdfDict d = (PdfDict)DecryptVal(stm.Dict, objNum, genNum);
+                bool skipMeta = !secHandler.EncryptMetadata && (d.Get("Type") is PdfName) && ((PdfName)d.Get("Type")).Raw == "Metadata";
+                byte[] decData = skipMeta ? stm.Data : secHandler.DecryptData(stm.Data, objNum, genNum, true);
+                return new PdfStream(d, decData);
+            }
+            return v;
         }
 
         PdfVal GetFromObjStm(int stmObjNum, int targetObjNum)
@@ -1288,7 +2072,7 @@ namespace GambarKePdf
 
         public int CopyPageTo(int pageIndex, int userRotation, Stream outStream, List<long> offs, Dictionary<int, int> objMap)
         {
-            return CopyPageTo(pageIndex, userRotation, 0, 0, 0, 0, null, null, false, outStream, offs, objMap);
+            return CopyPageTo(pageIndex, userRotation, 0, 0, 0, 0, null, null, false, outStream, offs, objMap, null);
         }
 
         void ComputePageBoxAndRot(PageNode pn, int userRotation,
@@ -1327,7 +2111,7 @@ namespace GambarKePdf
         internal int CopyPageAsFormXObject(int pageIndex, int userRotation,
             double cropL, double cropT, double cropR, double cropB,
             Stream outStream, List<long> offs, Dictionary<int, int> objMap,
-            out double bx1, out double by1, out double bx2, out double by2, out int totalRot)
+            out double bx1, out double by1, out double bx2, out double by2, out int totalRot, PdfSecurityHandler sec = null)
         {
             PageNode pn = pages[pageIndex];
             ComputePageBoxAndRot(pn, userRotation, cropL, cropT, cropR, cropB, out bx1, out by1, out bx2, out by2, out totalRot);
@@ -1376,21 +2160,21 @@ namespace GambarKePdf
             offs.Add(0);
             Queue<int> queue = new Queue<int>();
             EnqueueRefs(formStm, objMap, offs, queue);
-            WriteObj(outStream, offs, formId, formStm, objMap);
+            WriteObj(outStream, offs, formId, formStm, objMap, sec);
 
             while (queue.Count > 0)
             {
                 int oldId = queue.Dequeue();
                 PdfVal val = GetObject(oldId);
                 EnqueueRefs(val, objMap, offs, queue);
-                WriteObj(outStream, offs, objMap[oldId], val, objMap);
+                WriteObj(outStream, offs, objMap[oldId], val, objMap, sec);
             }
             return formId;
         }
 
         internal int CopyPageTo(int pageIndex, int userRotation, double cropL, double cropT, double cropR, double cropB,
             PdfBuilder.PageOverlayContext overlay, string pnText, bool flattenVector,
-            Stream outStream, List<long> offs, Dictionary<int, int> objMap)
+            Stream outStream, List<long> offs, Dictionary<int, int> objMap, PdfSecurityHandler sec = null)
         {
             PageNode pn = pages[pageIndex];
             PdfDict newPage = new PdfDict();
@@ -1535,7 +2319,11 @@ namespace GambarKePdf
                 int ovContentId = offs.Count;
                 offs.Add(0);
                 offs[ovContentId] = outStream.Position;
-                PdfIO.W(outStream, ovContentId + " 0 obj\n<< /Length " + ovStr.Length + " >>\nstream\n" + ovStr + "endstream\nendobj\n");
+                byte[] ovBytes = Encoding.ASCII.GetBytes(ovStr);
+                if (sec != null) ovBytes = sec.EncryptData(ovBytes, ovContentId, 0, true);
+                PdfIO.W(outStream, ovContentId + " 0 obj\n<< /Length " + ovBytes.Length + " >>\nstream\n");
+                if (ovBytes.Length > 0) outStream.Write(ovBytes, 0, ovBytes.Length);
+                PdfIO.W(outStream, "endstream\nendobj\n");
 
                 PdfVal existingContents = newPage.Get("Contents");
                 PdfArray newContents = new PdfArray();
@@ -1556,14 +2344,14 @@ namespace GambarKePdf
             offs.Add(0);
             Queue<int> queue = new Queue<int>();
             EnqueueRefs(newPage, objMap, offs, queue);
-            WriteObj(outStream, offs, newPageId, newPage, objMap);
+            WriteObj(outStream, offs, newPageId, newPage, objMap, sec);
 
             while (queue.Count > 0)
             {
                 int oldId = queue.Dequeue();
                 PdfVal val = GetObject(oldId);
                 EnqueueRefs(val, objMap, offs, queue);
-                WriteObj(outStream, offs, objMap[oldId], val, objMap);
+                WriteObj(outStream, offs, objMap[oldId], val, objMap, sec);
             }
             return newPageId;
         }
@@ -1791,11 +2579,12 @@ namespace GambarKePdf
             return d;
         }
 
-        static void WriteObj(Stream s, List<long> offs, int id, PdfVal val, Dictionary<int, int> objMap)
+        static void WriteObj(Stream s, List<long> offs, int id, PdfVal val, Dictionary<int, int> objMap, PdfSecurityHandler sec = null)
         {
             offs[id] = s.Position;
             PdfIO.W(s, id + " 0 obj\n");
-            val.WriteTo(s, delegate(int oldId) { return objMap[oldId]; });
+            Func<byte[], bool, byte[]> enc = sec == null ? (Func<byte[], bool, byte[]>)null : delegate(byte[] b, bool isStm) { return sec.EncryptData(b, id, 0, isStm); };
+            val.WriteTo(s, delegate(int oldId) { return objMap[oldId]; }, enc);
             PdfIO.W(s, "\nendobj\n");
         }
 
@@ -1840,13 +2629,15 @@ namespace GambarKePdf
     {
         static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
 
-        static byte[] EncodeRotatedJpeg(Bitmap src, int rotation, double cropL, double cropT, double cropR, double cropB, int quality, bool grayscale, out int pw, out int ph)
+        static byte[] EncodeRotatedJpeg(Bitmap src, int rotation, double cropL, double cropT, double cropR, double cropB, int quality, bool grayscale, out int pw, out int ph, IList<RedactionRect> redactions = null)
         {
             using (Bitmap rot = ImageUtil.Rotate(src, rotation))
             using (Bitmap cropped = ImageUtil.CropNormalized(rot, cropL, cropT, cropR, cropB))
             using (Bitmap bmp = grayscale ? ImageUtil.ToGrayscale(cropped) : null)
             {
                 Bitmap finalBmp = bmp ?? cropped;
+                if (redactions != null && redactions.Count > 0)
+                    ImageUtil.ApplyRedactions(finalBmp, redactions);
                 pw = finalBmp.Width;
                 ph = finalBmp.Height;
                 return ImageUtil.EncodeJpeg(finalBmp, quality);
@@ -2011,7 +2802,7 @@ namespace GambarKePdf
 
         static int WriteJpegPage(FileStream fs, List<long> offs, byte[] jpg, int pw, int ph,
             double pageW, double pageH, double x, double y, double dw, double dh,
-            PageOverlayContext overlay, string pnText)
+            PageOverlayContext overlay, string pnText, PdfSecurityHandler sec = null)
         {
             int pageId = offs.Count; offs.Add(0);
             int contentId = offs.Count; offs.Add(0);
@@ -2036,19 +2827,43 @@ namespace GambarKePdf
             if (hasPn) content += BuildPageNumberStream(0, 0, pageW, pageH, 0, pnText, overlay.Pn);
 
             offs[contentId] = fs.Position;
-            PdfIO.W(fs, contentId + " 0 obj\n<< /Length " + content.Length + " >>\nstream\n" + content + "endstream\nendobj\n");
+            byte[] contBytes = Encoding.ASCII.GetBytes(content);
+            if (sec != null) contBytes = sec.EncryptData(contBytes, contentId, 0, true);
+            PdfIO.W(fs, contentId + " 0 obj\n<< /Length " + contBytes.Length + " >>\nstream\n");
+            if (contBytes.Length > 0) fs.Write(contBytes, 0, contBytes.Length);
+            PdfIO.W(fs, "endstream\nendobj\n");
 
             offs[imageId] = fs.Position;
+            byte[] imgBytes = sec != null ? sec.EncryptData(jpg, imageId, 0, true) : jpg;
             PdfIO.W(fs, imageId + " 0 obj\n<< /Type /XObject /Subtype /Image /Width " + pw + " /Height " + ph +
-                  " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + jpg.Length + " >>\nstream\n");
-            fs.Write(jpg, 0, jpg.Length);
+                  " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + imgBytes.Length + " >>\nstream\n");
+            fs.Write(imgBytes, 0, imgBytes.Length);
             PdfIO.W(fs, "\nendstream\nendobj\n");
 
             return pageId;
         }
 
-        static string EncodePdfString(string s)
+        static string EncodePdfString(string s, int objId = 0, PdfSecurityHandler sec = null)
         {
+            if (sec != null)
+            {
+                byte[] raw;
+                bool asciiEnc = true;
+                for (int i = 0; i < s.Length; i++) if (s[i] < 0x20 || s[i] > 0x7E) { asciiEnc = false; break; }
+                if (asciiEnc)
+                {
+                    raw = Encoding.ASCII.GetBytes(s ?? "");
+                }
+                else
+                {
+                    byte[] u16 = Encoding.BigEndianUnicode.GetBytes(s ?? "");
+                    raw = new byte[2 + u16.Length];
+                    raw[0] = 0xFE; raw[1] = 0xFF;
+                    Buffer.BlockCopy(u16, 0, raw, 2, u16.Length);
+                }
+                byte[] enc = sec.EncryptData(raw, objId, 0, false);
+                return "<" + PdfSecurityHandler.ToHex(enc) + ">";
+            }
             if (string.IsNullOrEmpty(s)) return "()";
             bool ascii = true;
             for (int i = 0; i < s.Length; i++)
@@ -2077,27 +2892,31 @@ namespace GambarKePdf
             return hx.ToString();
         }
 
-        static int WriteImageAsFormXObject(FileStream fs, List<long> offs, byte[] jpg, int pw, int ph, double subW, double subH)
+        static int WriteImageAsFormXObject(FileStream fs, List<long> offs, byte[] jpg, int pw, int ph, double subW, double subH, PdfSecurityHandler sec = null)
         {
             int imgId = offs.Count;
             offs.Add(fs.Position);
+            byte[] imgBytes = sec != null ? sec.EncryptData(jpg, imgId, 0, true) : jpg;
             PdfIO.W(fs, imgId + " 0 obj\n<< /Type /XObject /Subtype /Image /Width " + pw + " /Height " + ph +
-                  " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + jpg.Length + " >>\nstream\n");
-            fs.Write(jpg, 0, jpg.Length);
+                  " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + imgBytes.Length + " >>\nstream\n");
+            fs.Write(imgBytes, 0, imgBytes.Length);
             PdfIO.W(fs, "\nendstream\nendobj\n");
 
             string body = "q\n" + N(subW) + " 0 0 " + N(subH) + " 0 0 cm\n/Im0 Do\nQ\n";
             int formId = offs.Count;
             offs.Add(fs.Position);
+            byte[] bodyBytes = Encoding.ASCII.GetBytes(body);
+            if (sec != null) bodyBytes = sec.EncryptData(bodyBytes, formId, 0, true);
             PdfIO.W(fs, formId + " 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [ 0 0 " + N(subW) + " " + N(subH) +
-                  " ] /Resources << /XObject << /Im0 " + imgId + " 0 R >> >> /Length " + body.Length + " >>\nstream\n" +
-                  body + "endstream\nendobj\n");
+                  " ] /Resources << /XObject << /Im0 " + imgId + " 0 R >> >> /Length " + bodyBytes.Length + " >>\nstream\n");
+            if (bodyBytes.Length > 0) fs.Write(bodyBytes, 0, bodyBytes.Length);
+            PdfIO.W(fs, "endstream\nendobj\n");
             return formId;
         }
 
         static void BuildMultiPageSheets(FileStream fs, List<long> offs, IList<PageSpec> pages, PdfSettings st,
             MultiPageLayoutSettings nup, PageOverlayContext overlay, PageNumberSettings pn, List<int> pageIds,
-            Dictionary<string, PdfReader> pdfCache, Dictionary<string, Dictionary<int, int>> pdfObjMaps, Action<int> progress)
+            Dictionary<string, PdfReader> pdfCache, Dictionary<string, Dictionary<int, int>> pdfObjMaps, Action<int> progress, PdfSecurityHandler sec = null)
         {
             int n = pages.Count;
             int perSheet = nup.PagesPerSheet;
@@ -2138,26 +2957,27 @@ namespace GambarKePdf
                     double bx1 = 0, by1 = 0, bx2 = 0, by2 = 0;
                     int totalRot = 0;
 
+                    bool hasRedact = spec.Redactions != null && spec.Redactions.Count > 0;
                     if (spec.IsPdf)
                     {
-                        if (st.CompressPdf || st.Grayscale || (st.FlattenPdf && st.FlattenRaster))
+                        if (st.CompressPdf || st.Grayscale || (st.FlattenPdf && st.FlattenRaster) || hasRedact)
                         {
                             try
                             {
-                                int renderMax = (st.FlattenPdf && !st.CompressPdf) ? Math.Max(st.MaxPixels, 2400) : st.MaxPixels;
+                                int renderMax = (st.FlattenPdf || hasRedact) && !st.CompressPdf ? Math.Max(st.MaxPixels, 2400) : st.MaxPixels;
                                 using (Bitmap raw = PdfRasterizer.TryRenderPage(spec.Path, spec.PdfPageIndex, spec.WidthPt, spec.HeightPt, renderMax, false))
                                 {
                                     if (raw != null)
                                     {
                                         int pw, ph;
-                                        byte[] jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, st.Grayscale, out pw, out ph);
+                                        byte[] jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, st.Grayscale, out pw, out ph, spec.Redactions);
                                         double pwPt = spec.WidthPt > 0 ? spec.WidthPt : (pw * 72.0 / 96.0);
                                         double phPt = spec.HeightPt > 0 ? spec.HeightPt : (ph * 72.0 / 96.0);
                                         if (spec.Rotation == 90 || spec.Rotation == 270) { double t = pwPt; pwPt = phPt; phPt = t; }
                                         pwPt = Math.Max(1.0, pwPt * (1.0 - spec.CropLeft - spec.CropRight));
                                         phPt = Math.Max(1.0, phPt * (1.0 - spec.CropTop - spec.CropBottom));
                                         bx2 = pwPt; by2 = phPt;
-                                        formId = WriteImageAsFormXObject(fs, offs, jpg, pw, ph, pwPt, phPt);
+                                        formId = WriteImageAsFormXObject(fs, offs, jpg, pw, ph, pwPt, phPt, sec);
                                     }
                                 }
                             }
@@ -2168,12 +2988,12 @@ namespace GambarKePdf
                             PdfReader reader;
                             if (!pdfCache.TryGetValue(spec.Path, out reader))
                             {
-                                reader = new PdfReader(spec.Path);
+                                reader = new PdfReader(spec.Path, spec.Password);
                                 pdfCache[spec.Path] = reader;
                                 pdfObjMaps[spec.Path] = new Dictionary<int, int>();
                             }
                             formId = reader.CopyPageAsFormXObject(spec.PdfPageIndex, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom,
-                                fs, offs, pdfObjMaps[spec.Path], out bx1, out by1, out bx2, out by2, out totalRot);
+                                fs, offs, pdfObjMaps[spec.Path], out bx1, out by1, out bx2, out by2, out totalRot, sec);
                         }
                     }
                     else
@@ -2181,10 +3001,10 @@ namespace GambarKePdf
                         int ow, oh, pw, ph;
                         byte[] jpg;
                         using (Bitmap raw = ImageUtil.Load(spec.Path, st.MaxPixels, out ow, out oh))
-                            jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, st.Grayscale, out pw, out ph);
+                            jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, st.Grayscale, out pw, out ph, spec.Redactions);
                         double scImg = 842.0 / Math.Max(pw, ph);
                         bx2 = pw * scImg; by2 = ph * scImg;
-                        formId = WriteImageAsFormXObject(fs, offs, jpg, pw, ph, bx2, by2);
+                        formId = WriteImageAsFormXObject(fs, offs, jpg, pw, ph, bx2, by2, sec);
                     }
 
                     string fmName = "/Fm" + k;
@@ -2246,7 +3066,11 @@ namespace GambarKePdf
                 string bodyStr = body.ToString();
                 int contId = offs.Count;
                 offs.Add(fs.Position);
-                PdfIO.W(fs, contId + " 0 obj\n<< /Length " + bodyStr.Length + " >>\nstream\n" + bodyStr + "endstream\nendobj\n");
+                byte[] bodyBytes = Encoding.ASCII.GetBytes(bodyStr);
+                if (sec != null) bodyBytes = sec.EncryptData(bodyBytes, contId, 0, true);
+                PdfIO.W(fs, contId + " 0 obj\n<< /Length " + bodyBytes.Length + " >>\nstream\n");
+                if (bodyBytes.Length > 0) fs.Write(bodyBytes, 0, bodyBytes.Length);
+                PdfIO.W(fs, "endstream\nendobj\n");
 
                 StringBuilder res = new StringBuilder();
                 res.Append("<< /XObject << ").Append(xobjs);
@@ -2292,9 +3116,15 @@ namespace GambarKePdf
 
                 List<int> pageIds = new List<int>(n);
 
+                byte[] id0 = new byte[16];
+                using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider()) rng.GetBytes(id0);
+                PdfSecurityHandler sec = (st.Security != null && st.Security.Enabled)
+                    ? PdfSecurityHandler.CreateForEncryption(st.Security, id0)
+                    : null;
+
                 using (FileStream fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
                 {
-                    PdfIO.W(fs, "%PDF-1.4\n");
+                    PdfIO.W(fs, (sec != null && sec.V == 5) ? "%PDF-1.7\n" : (sec != null && sec.V == 4 ? "%PDF-1.6\n" : "%PDF-1.4\n"));
                     fs.Write(new byte[] { 0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A }, 0, 6);
 
                     offs[1] = fs.Position;
@@ -2338,9 +3168,10 @@ namespace GambarKePdf
                                     overlay.WmImgId = offs.Count;
                                     offs.Add(0);
                                     offs[overlay.WmImgId] = fs.Position;
+                                    byte[] wmBytes = sec != null ? sec.EncryptData(wmJpg, overlay.WmImgId, 0, true) : wmJpg;
                                     PdfIO.W(fs, overlay.WmImgId + " 0 obj\n<< /Type /XObject /Subtype /Image /Width " + bmp.Width + " /Height " + bmp.Height +
-                                          " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + wmJpg.Length + " >>\nstream\n");
-                                    fs.Write(wmJpg, 0, wmJpg.Length);
+                                          " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + wmBytes.Length + " >>\nstream\n");
+                                    fs.Write(wmBytes, 0, wmBytes.Length);
                                     PdfIO.W(fs, "\nendstream\nendobj\n");
                                 }
                             }
@@ -2358,7 +3189,7 @@ namespace GambarKePdf
                     MultiPageLayoutSettings nup = st.MultiPageLayout != null && st.MultiPageLayout.Enabled ? st.MultiPageLayout : null;
                     if (nup != null)
                     {
-                        BuildMultiPageSheets(fs, offs, pages, st, nup, overlay, pn, pageIds, pdfCache, pdfObjMaps, progress);
+                        BuildMultiPageSheets(fs, offs, pages, st, nup, overlay, pn, pageIds, pdfCache, pdfObjMaps, progress, sec);
                     }
                     else
                     for (int i = 0; i < n; i++)
@@ -2371,26 +3202,27 @@ namespace GambarKePdf
                             pnText = fmt.Replace("{n}", (pn.StartNumber + i).ToString(Inv))
                                         .Replace("{total}", n.ToString(Inv));
                         }
+                        bool hasRedact = spec.Redactions != null && spec.Redactions.Count > 0;
                         if (spec.IsPdf)
                         {
                             int pid = -1;
-                            if (st.CompressPdf || st.Grayscale || (st.FlattenPdf && st.FlattenRaster))
+                            if (st.CompressPdf || st.Grayscale || (st.FlattenPdf && st.FlattenRaster) || hasRedact)
                             {
                                 try
                                 {
-                                    int renderMax = (st.FlattenPdf && !st.CompressPdf) ? Math.Max(st.MaxPixels, 2400) : st.MaxPixels;
+                                    int renderMax = (st.FlattenPdf || hasRedact) && !st.CompressPdf ? Math.Max(st.MaxPixels, 2400) : st.MaxPixels;
                                     using (Bitmap raw = PdfRasterizer.TryRenderPage(spec.Path, spec.PdfPageIndex, spec.WidthPt, spec.HeightPt, renderMax, false))
                                     {
                                         if (raw != null)
                                         {
                                             int pw, ph;
-                                            byte[] jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, st.Grayscale, out pw, out ph);
+                                            byte[] jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, st.Grayscale, out pw, out ph, spec.Redactions);
                                             double pageW = spec.WidthPt > 0 ? spec.WidthPt : (pw * 72.0 / 96.0);
                                             double pageH = spec.HeightPt > 0 ? spec.HeightPt : (ph * 72.0 / 96.0);
                                             if (spec.Rotation == 90 || spec.Rotation == 270) { double t = pageW; pageW = pageH; pageH = t; }
                                             pageW = Math.Max(1.0, pageW * (1.0 - spec.CropLeft - spec.CropRight));
                                             pageH = Math.Max(1.0, pageH * (1.0 - spec.CropTop - spec.CropBottom));
-                                            pid = WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, 0, 0, pageW, pageH, overlay, pnText);
+                                            pid = WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, 0, 0, pageW, pageH, overlay, pnText, sec);
                                         }
                                     }
                                 }
@@ -2401,11 +3233,11 @@ namespace GambarKePdf
                                 PdfReader reader;
                                 if (!pdfCache.TryGetValue(spec.Path, out reader))
                                 {
-                                    reader = new PdfReader(spec.Path);
+                                    reader = new PdfReader(spec.Path, spec.Password);
                                     pdfCache[spec.Path] = reader;
                                     pdfObjMaps[spec.Path] = new Dictionary<int, int>();
                                 }
-                                pid = reader.CopyPageTo(spec.PdfPageIndex, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, overlay, pnText, st.FlattenPdf && !st.FlattenRaster, fs, offs, pdfObjMaps[spec.Path]);
+                                pid = reader.CopyPageTo(spec.PdfPageIndex, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, overlay, pnText, st.FlattenPdf && !st.FlattenRaster, fs, offs, pdfObjMaps[spec.Path], sec);
                             }
                             pageIds.Add(pid);
                         }
@@ -2414,7 +3246,7 @@ namespace GambarKePdf
                             int ow, oh, pw, ph;
                             byte[] jpg;
                             using (Bitmap raw = ImageUtil.Load(spec.Path, st.MaxPixels, out ow, out oh))
-                                jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, st.Grayscale, out pw, out ph);
+                                jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, st.Grayscale, out pw, out ph, spec.Redactions);
 
                             double pageW, pageH, x, y, dw, dh;
                             if (st.PageMode == 2)
@@ -2436,7 +3268,7 @@ namespace GambarKePdf
                                 x = (bw - dw) / 2; y = (bh - dh) / 2;
                             }
 
-                            pageIds.Add(WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, x, y, dw, dh, overlay, pnText));
+                            pageIds.Add(WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, x, y, dw, dh, overlay, pnText, sec));
                         }
 
                         if (progress != null) progress(i + 1);
@@ -2454,14 +3286,25 @@ namespace GambarKePdf
                     PdfMetadata md = st.Metadata != null && st.Metadata.Enabled ? st.Metadata : null;
                     if (md != null)
                     {
-                        if (!string.IsNullOrEmpty(md.Title)) infoSb.Append("/Title ").Append(EncodePdfString(md.Title)).Append(' ');
-                        if (!string.IsNullOrEmpty(md.Author)) infoSb.Append("/Author ").Append(EncodePdfString(md.Author)).Append(' ');
-                        if (!string.IsNullOrEmpty(md.Subject)) infoSb.Append("/Subject ").Append(EncodePdfString(md.Subject)).Append(' ');
-                        if (!string.IsNullOrEmpty(md.Keywords)) infoSb.Append("/Keywords ").Append(EncodePdfString(md.Keywords)).Append(' ');
+                        if (!string.IsNullOrEmpty(md.Title)) infoSb.Append("/Title ").Append(EncodePdfString(md.Title, infoId, sec)).Append(' ');
+                        if (!string.IsNullOrEmpty(md.Author)) infoSb.Append("/Author ").Append(EncodePdfString(md.Author, infoId, sec)).Append(' ');
+                        if (!string.IsNullOrEmpty(md.Subject)) infoSb.Append("/Subject ").Append(EncodePdfString(md.Subject, infoId, sec)).Append(' ');
+                        if (!string.IsNullOrEmpty(md.Keywords)) infoSb.Append("/Keywords ").Append(EncodePdfString(md.Keywords, infoId, sec)).Append(' ');
                     }
                     string nowDate = "D:" + DateTime.Now.ToString("yyyyMMddHHmmss", Inv);
-                    infoSb.Append("/Producer (Gambar ke PDF) /CreationDate (").Append(nowDate).Append(") /ModDate (").Append(nowDate).Append(") >>\nendobj\n");
+                    infoSb.Append("/Producer ").Append(EncodePdfString("Gambar ke PDF", infoId, sec))
+                          .Append(" /CreationDate ").Append(EncodePdfString(nowDate, infoId, sec))
+                          .Append(" /ModDate ").Append(EncodePdfString(nowDate, infoId, sec))
+                          .Append(" >>\nendobj\n");
                     PdfIO.W(fs, infoSb.ToString());
+
+                    int encryptId = -1;
+                    if (sec != null)
+                    {
+                        encryptId = offs.Count;
+                        offs.Add(fs.Position);
+                        PdfIO.W(fs, encryptId + " 0 obj\n" + sec.BuildEncryptDictString() + "\nendobj\n");
+                    }
 
                     long xrefPos = fs.Position;
                     StringBuilder sb = new StringBuilder();
@@ -2469,8 +3312,10 @@ namespace GambarKePdf
                     sb.Append("0000000000 65535 f \n");
                     for (int k = 1; k < offs.Count; k++)
                         sb.Append(offs[k].ToString("D10", Inv)).Append(" 00000 n \n");
-                    sb.Append("trailer\n<< /Size ").Append(offs.Count).Append(" /Root 1 0 R /Info ").Append(infoId)
-                      .Append(" 0 R >>\nstartxref\n").Append(xrefPos).Append("\n%%EOF\n");
+                    sb.Append("trailer\n<< /Size ").Append(offs.Count).Append(" /Root 1 0 R /Info ").Append(infoId).Append(" 0 R");
+                    if (encryptId > 0) sb.Append(" /Encrypt ").Append(encryptId).Append(" 0 R");
+                    string idHex = PdfSecurityHandler.ToHex(id0);
+                    sb.Append(" /ID [<").Append(idHex).Append("> <").Append(idHex).Append(">] >>\nstartxref\n").Append(xrefPos).Append("\n%%EOF\n");
                     PdfIO.W(fs, sb.ToString());
                 }
 
@@ -2526,6 +3371,22 @@ namespace GambarKePdf
             }
         }
 
+        static PdfDocument LoadPdfDocWithPassword(Windows.Storage.Streams.InMemoryRandomAccessStream inRas, string path)
+        {
+            try
+            {
+                inRas.Seek(0);
+                return WaitOp(PdfDocument.LoadFromStreamAsync(inRas));
+            }
+            catch
+            {
+                string pwd = PdfPasswordCache.Get(path);
+                if (pwd == null) throw;
+                inRas.Seek(0);
+                return WaitOp(PdfDocument.LoadFromStreamAsync(inRas, pwd));
+            }
+        }
+
         public static Bitmap TryRenderPage(string path, int pageIndex, double widthPt, double heightPt, int maxPx, bool drawBorder)
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
@@ -2558,7 +3419,7 @@ namespace GambarKePdf
                             dw.DetachStream();
                         }
                         inRas.Seek(0);
-                        cachedDoc = WaitOp(PdfDocument.LoadFromStreamAsync(inRas));
+                        cachedDoc = LoadPdfDocWithPassword(inRas, path);
                         cachedStream = inRas;
                         cachedPath = path;
                     }

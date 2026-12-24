@@ -37,6 +37,8 @@ namespace GambarKePdf
         public double HeightPt;
         public double CropL, CropT, CropR, CropB;
         public bool HasCrop { get { return CropL > 0 || CropT > 0 || CropR > 0 || CropB > 0; } }
+        public string PdfPassword;
+        public List<RedactionRect> Redactions = new List<RedactionRect>();
         public Bitmap Thumb;   // thumbnail berorientasi benar, tanpa rotasi pengguna (null untuk PDF)
         public Bitmap Tile;    // ubin untuk ListView (sudah dirotasi); null = perlu dibuat ulang
         public int W, H;       // ukuran asli (px) untuk gambar
@@ -46,6 +48,8 @@ namespace GambarKePdf
             Item cp = (Item)MemberwiseClone();
             cp.Tile = null;
             cp.Thumb = Thumb != null ? (Bitmap)Thumb.Clone() : null;
+            cp.Redactions = new List<RedactionRect>(Redactions.Count);
+            foreach (RedactionRect r in Redactions) cp.Redactions.Add(r.Clone());
             return cp;
         }
 
@@ -73,12 +77,13 @@ namespace GambarKePdf
         PictureBox pic;
         Label info, hint;
         ToolStrip tools;
-        ToolStripButton btnPageNum, btnWatermark, btnMetadata, btnNup, btnExtractImg, btnCompress, btnFlatten;
+        ToolStripButton btnPageNum, btnWatermark, btnMetadata, btnNup, btnExtractImg, btnCompress, btnFlatten, btnSecurity, btnRedact;
         ComboBox cbPage, cbMargin, cbQuality;
         PageNumberSettings pageNumbers = new PageNumberSettings();
         WatermarkSettings watermark = new WatermarkSettings();
         PdfMetadata metadata = new PdfMetadata();
         MultiPageLayoutSettings multiPage = new MultiPageLayoutSettings();
+        PdfSecuritySettings security = new PdfSecuritySettings();
         bool advCompActive;
         int advJpegQuality = 75;
         int advMaxPixels = 1800;
@@ -294,6 +299,10 @@ namespace GambarKePdf
             tools.Items.Add(btnCompress);
             btnFlatten = MakeButton("Ratakan PDF...", "Ratakan form dan anotasi PDF menjadi konten statis atau raster (Flatten)", delegate { ConfigureFlatten(); });
             tools.Items.Add(btnFlatten);
+            btnSecurity = MakeButton("Keamanan...", "Atur kata sandi buka, kata sandi izin, dan enkripsi PDF (RC4 / AES)", delegate { ConfigureSecurity(); });
+            tools.Items.Add(btnSecurity);
+            btnRedact = MakeButton("Redaksi...", "Tutup permanen area sensitif pada halaman terpilih (Area Redaction)", delegate { RedactSelected(); });
+            tools.Items.Add(btnRedact);
 
             // ---- status
             status = new StatusStrip();
@@ -377,12 +386,14 @@ namespace GambarKePdf
                 btnCompress.Text = advCompActive ? (advGrayscale ? "Kompresi + Abu-abu..." : "Kompresi (Aktif)...") : "Kompresi...";
             if (btnFlatten != null)
                 btnFlatten.Text = flattenPdf ? "Ratakan PDF (Aktif)..." : "Ratakan PDF...";
+            if (btnSecurity != null)
+                btnSecurity.Text = security.Enabled ? "Keamanan (Aktif)..." : "Keamanan...";
             foreach (ToolStripItem t in tools.Items)
             {
                 ToolStripButton b = t as ToolStripButton;
                 if (b == null || b.Text == "Tambah File") continue;
                 if (b == btnExtractImg || b == btnFlatten) { b.Enabled = hasPdf; continue; }
-                b.Enabled = (b.Text == "Kosongkan" || b.Text == "Pisah PDF..." || b.Text == "Ekspor Gambar..." || b == btnPageNum || b == btnWatermark || b == btnMetadata || b == btnNup || b == btnCompress) ? has : sel;
+                b.Enabled = (b.Text == "Kosongkan" || b.Text == "Pisah PDF..." || b.Text == "Ekspor Gambar..." || b == btnPageNum || b == btnWatermark || b == btnMetadata || b == btnNup || b == btnCompress || b == btnSecurity) ? has : sel;
             }
             btnSave.Enabled = has;
             btnSave.BackColor = has ? Color.FromArgb(0, 103, 192) : Color.FromArgb(160, 175, 190);
@@ -560,24 +571,28 @@ namespace GambarKePdf
                     {
                         using (Bitmap rot = ImageUtil.Rotate(previewSrc, it.Rotation))
                             previewView = ImageUtil.CropNormalized(rot, it.CropL, it.CropT, it.CropR, it.CropB);
+                        if (it.Redactions.Count > 0) ImageUtil.ApplyRedactions(previewView, it.Redactions);
                     }
                     else
                     {
                         previewView = RenderPdfPreview(it, rotPw, rotPh, wMm, hMm);
                     }
                     pic.Image = previewView;
-                    info.Text = string.Format("Halaman {0}  |  {1} (Hal. {2}/{3})  |  {4:0} x {5:0} mm  |  rotasi {6}°{7}",
+                    info.Text = string.Format("Halaman {0}  |  {1} (Hal. {2}/{3})  |  {4:0} x {5:0} mm  |  rotasi {6}°{7}{8}",
                         idx + 1, Path.GetFileName(it.Path), it.PdfPageIndex + 1, it.PdfPageCount, wMm, hMm, it.Rotation,
-                        it.HasCrop ? "  |  crop" : "");
+                        it.HasCrop ? "  |  crop" : "",
+                        it.Redactions.Count > 0 ? "  |  redaksi (" + it.Redactions.Count + ")" : "");
                 }
                 else
                 {
                     using (Bitmap rot = ImageUtil.Rotate(previewSrc, it.Rotation))
                         previewView = ImageUtil.CropNormalized(rot, it.CropL, it.CropT, it.CropR, it.CropB);
+                    if (it.Redactions.Count > 0) ImageUtil.ApplyRedactions(previewView, it.Redactions);
                     pic.Image = previewView;
-                    info.Text = string.Format("Halaman {0}  |  {1}  |  {2} x {3} px  |  rotasi {4}°{5}",
+                    info.Text = string.Format("Halaman {0}  |  {1}  |  {2} x {3} px  |  rotasi {4}°{5}{6}",
                         idx + 1, Path.GetFileName(it.Path), it.W, it.H, it.Rotation,
-                        it.HasCrop ? "  |  crop" : "");
+                        it.HasCrop ? "  |  crop" : "",
+                        it.Redactions.Count > 0 ? "  |  redaksi (" + it.Redactions.Count + ")" : "");
                 }
             }
             catch (Exception ex)
@@ -722,7 +737,24 @@ namespace GambarKePdf
                         {
                             if (PdfUtil.IsPdf(p))
                             {
-                                PdfDocInfo doc = PdfReader.ReadInfo(p);
+                                string usedPwd = null;
+                                PdfDocInfo doc = null;
+                                while (true)
+                                {
+                                    try
+                                    {
+                                        doc = PdfReader.ReadInfo(p, usedPwd);
+                                        break;
+                                    }
+                                    catch (PdfPasswordException)
+                                    {
+                                        bool retry = usedPwd != null;
+                                        string entered = null;
+                                        Invoke((MethodInvoker)delegate { entered = PromptPdfPassword(p, retry); });
+                                        if (entered == null) throw new InvalidOperationException("PDF dilindungi kata sandi.");
+                                        usedPwd = entered;
+                                    }
+                                }
                                 if (doc.PageCount == 0) throw new InvalidOperationException("PDF kosong.");
                                 for (int pi = 0; pi < doc.Pages.Count; pi++)
                                 {
@@ -734,6 +766,7 @@ namespace GambarKePdf
                                     it.PdfPageCount = doc.PageCount;
                                     it.WidthPt = pinfo.WidthPt;
                                     it.HeightPt = pinfo.HeightPt;
+                                    it.PdfPassword = usedPwd;
                                     res.Items.Add(it);
                                 }
                             }
@@ -1106,6 +1139,12 @@ namespace GambarKePdf
             ps.CropTop = it.CropT;
             ps.CropRight = it.CropR;
             ps.CropBottom = it.CropB;
+            ps.Password = it.PdfPassword;
+            if (it.Redactions != null && it.Redactions.Count > 0)
+            {
+                ps.Redactions = new List<RedactionRect>(it.Redactions.Count);
+                foreach (RedactionRect r in it.Redactions) ps.Redactions.Add(r.Clone());
+            }
             return ps;
         }
 
@@ -1136,6 +1175,7 @@ namespace GambarKePdf
             st.MultiPageLayout = multiPage.Enabled ? multiPage : null;
             st.FlattenPdf = flattenPdf;
             st.FlattenRaster = flattenRaster;
+            st.Security = security.Enabled ? security : null;
         }
 
         void ConfigurePageNumbers()
@@ -1931,6 +1971,460 @@ namespace GambarKePdf
                 flattenPdf = chkEnable.Checked;
                 flattenRaster = rbRaster.Checked;
                 UpdateState();
+            }
+        }
+
+        string PromptPdfPassword(string path, bool wrongRetry)
+        {
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Kata Sandi PDF";
+                dlg.Font = Font;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.ClientSize = new Size(S(380), S(155));
+
+                Label lbl = new Label();
+                lbl.Text = (wrongRetry ? "Kata sandi salah. Coba lagi untuk:\r\n" : "Masukkan kata sandi untuk membuka:\r\n") + Path.GetFileName(path);
+                lbl.Location = new Point(S(16), S(14));
+                lbl.Size = new Size(S(348), S(38));
+                lbl.AutoEllipsis = true;
+                if (wrongRetry) lbl.ForeColor = Color.Firebrick;
+
+                TextBox txt = new TextBox();
+                txt.Location = new Point(S(16), S(58));
+                txt.Width = S(348);
+                txt.UseSystemPasswordChar = true;
+
+                CheckBox chkShow = new CheckBox();
+                chkShow.Text = "Tampilkan kata sandi";
+                chkShow.Location = new Point(S(16), S(86));
+                chkShow.AutoSize = true;
+                chkShow.CheckedChanged += delegate { txt.UseSystemPasswordChar = !chkShow.Checked; };
+
+                Button btnOk = new Button();
+                btnOk.Text = "Buka";
+                btnOk.DialogResult = DialogResult.OK;
+                btnOk.Location = new Point(S(198), S(114));
+                btnOk.Size = new Size(S(80), S(28));
+
+                Button btnCancel = new Button();
+                btnCancel.Text = "Batal";
+                btnCancel.DialogResult = DialogResult.Cancel;
+                btnCancel.Location = new Point(S(284), S(114));
+                btnCancel.Size = new Size(S(80), S(28));
+
+                dlg.AcceptButton = btnOk;
+                dlg.CancelButton = btnCancel;
+                dlg.Controls.AddRange(new Control[] { lbl, txt, chkShow, btnOk, btnCancel });
+                return dlg.ShowDialog(this) == DialogResult.OK ? txt.Text : null;
+            }
+        }
+
+        void ConfigureSecurity()
+        {
+            if (busy) return;
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Keamanan & Enkripsi PDF";
+                dlg.Font = Font;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.ClientSize = new Size(S(460), S(380));
+
+                CheckBox chkEnable = new CheckBox();
+                chkEnable.Text = "Aktifkan perlindungan kata sandi & enkripsi saat menyimpan PDF";
+                chkEnable.Location = new Point(S(16), S(16));
+                chkEnable.AutoSize = true;
+                chkEnable.Checked = security.Enabled;
+
+                Label lblUser = new Label();
+                lblUser.Text = "Kata sandi buka (User):";
+                lblUser.Location = new Point(S(16), S(50));
+                lblUser.AutoSize = true;
+                TextBox txtUser = new TextBox();
+                txtUser.Location = new Point(S(190), S(47));
+                txtUser.Width = S(250);
+                txtUser.UseSystemPasswordChar = true;
+                txtUser.Text = security.UserPassword ?? "";
+
+                Label lblOwner = new Label();
+                lblOwner.Text = "Kata sandi izin (Owner, opsional):";
+                lblOwner.Location = new Point(S(16), S(82));
+                lblOwner.AutoSize = true;
+                TextBox txtOwner = new TextBox();
+                txtOwner.Location = new Point(S(190), S(79));
+                txtOwner.Width = S(250);
+                txtOwner.UseSystemPasswordChar = true;
+                txtOwner.Text = security.OwnerPassword ?? "";
+
+                CheckBox chkShow = new CheckBox();
+                chkShow.Text = "Tampilkan kata sandi";
+                chkShow.Location = new Point(S(190), S(108));
+                chkShow.AutoSize = true;
+                chkShow.CheckedChanged += delegate
+                {
+                    bool mask = !chkShow.Checked;
+                    txtUser.UseSystemPasswordChar = mask;
+                    txtOwner.UseSystemPasswordChar = mask;
+                };
+
+                Label lblAlgo = new Label();
+                lblAlgo.Text = "Algoritma enkripsi:";
+                lblAlgo.Location = new Point(S(16), S(140));
+                lblAlgo.AutoSize = true;
+                ComboBox cbAlgo = new ComboBox();
+                cbAlgo.DropDownStyle = ComboBoxStyle.DropDownList;
+                cbAlgo.Location = new Point(S(190), S(137));
+                cbAlgo.Width = S(250);
+                cbAlgo.Items.AddRange(new object[]
+                {
+                    "AES-128 (PDF 1.6 — kompatibel luas)",
+                    "AES-256 (PDF 2.0 — paling aman)",
+                    "RC4-128 (PDF 1.4 — kompatibilitas lama)"
+                });
+                cbAlgo.SelectedIndex = Math.Max(0, Math.Min(2, security.EncryptionLevel));
+
+                GroupBox grpPerm = new GroupBox();
+                grpPerm.Text = "Izin Dokumen";
+                grpPerm.Location = new Point(S(16), S(174));
+                grpPerm.Size = new Size(S(424), S(142));
+
+                CheckBox chkPrint = new CheckBox { Text = "Izinkan cetak (Print)", Location = new Point(S(14), S(24)), AutoSize = true, Checked = security.AllowPrint };
+                CheckBox chkModify = new CheckBox { Text = "Izinkan ubah dokumen", Location = new Point(S(14), S(50)), AutoSize = true, Checked = security.AllowModify };
+                CheckBox chkCopy = new CheckBox { Text = "Izinkan salin teks/gambar", Location = new Point(S(14), S(76)), AutoSize = true, Checked = security.AllowCopy };
+                CheckBox chkAnnot = new CheckBox { Text = "Izinkan komentar/anotasi", Location = new Point(S(216), S(24)), AutoSize = true, Checked = security.AllowAnnotations };
+                CheckBox chkForm = new CheckBox { Text = "Izinkan isi formulir", Location = new Point(S(216), S(50)), AutoSize = true, Checked = security.AllowFillForms };
+                CheckBox chkAsm = new CheckBox { Text = "Izinkan susun halaman", Location = new Point(S(216), S(76)), AutoSize = true, Checked = security.AllowAssemble };
+                grpPerm.Controls.AddRange(new Control[] { chkPrint, chkModify, chkCopy, chkAnnot, chkForm, chkAsm });
+
+                Label lblHint = new Label();
+                lblHint.Text = "Catatan: membuka PDF terenkripsi lalu menyimpannya tanpa mengaktifkan\r\nkeamanan akan menghapus kata sandi (dekripsi).";
+                lblHint.Location = new Point(S(14), S(104));
+                lblHint.AutoSize = true;
+                lblHint.ForeColor = Color.FromArgb(90, 90, 90);
+                grpPerm.Controls.Add(lblHint);
+
+                Button btnOk = new Button();
+                btnOk.Text = "Simpan";
+                btnOk.Location = new Point(S(274), S(332));
+                btnOk.Size = new Size(S(80), S(28));
+                btnOk.Click += delegate
+                {
+                    if (chkEnable.Checked && string.IsNullOrEmpty(txtUser.Text) && string.IsNullOrEmpty(txtOwner.Text) &&
+                        chkPrint.Checked && chkModify.Checked && chkCopy.Checked && chkAnnot.Checked && chkForm.Checked && chkAsm.Checked)
+                    {
+                        MessageBox.Show(dlg, "Masukkan minimal satu kata sandi (buka atau izin), atau batasi salah satu izin dokumen.",
+                            Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    dlg.DialogResult = DialogResult.OK;
+                    dlg.Close();
+                };
+
+                Button btnCancel = new Button();
+                btnCancel.Text = "Batal";
+                btnCancel.DialogResult = DialogResult.Cancel;
+                btnCancel.Location = new Point(S(360), S(332));
+                btnCancel.Size = new Size(S(80), S(28));
+
+                Action syncEnabled = delegate
+                {
+                    bool on = chkEnable.Checked;
+                    txtUser.Enabled = on;
+                    txtOwner.Enabled = on;
+                    chkShow.Enabled = on;
+                    cbAlgo.Enabled = on;
+                    grpPerm.Enabled = on;
+                };
+                chkEnable.CheckedChanged += delegate { syncEnabled(); };
+                syncEnabled();
+
+                dlg.AcceptButton = btnOk;
+                dlg.CancelButton = btnCancel;
+                dlg.Controls.AddRange(new Control[] { chkEnable, lblUser, txtUser, lblOwner, txtOwner, chkShow, lblAlgo, cbAlgo, grpPerm, btnOk, btnCancel });
+
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                security.Enabled = chkEnable.Checked;
+                security.UserPassword = txtUser.Text;
+                security.OwnerPassword = txtOwner.Text;
+                security.EncryptionLevel = cbAlgo.SelectedIndex;
+                security.AllowPrint = chkPrint.Checked;
+                security.AllowModify = chkModify.Checked;
+                security.AllowCopy = chkCopy.Checked;
+                security.AllowAnnotations = chkAnnot.Checked;
+                security.AllowFillForms = chkForm.Checked;
+                security.AllowAssemble = chkAsm.Checked;
+                UpdateState();
+            }
+        }
+
+        void RedactSelected()
+        {
+            if (busy) return;
+            List<int> sel = SelectedIdx();
+            if (sel.Count == 0) return;
+
+            Item first = items[sel[0]];
+            Bitmap baseBmp = null;
+            try
+            {
+                if (first.IsPdf)
+                {
+                    double pw0 = first.WidthPt > 0 ? first.WidthPt : 595.28;
+                    double ph0 = first.HeightPt > 0 ? first.HeightPt : 841.89;
+                    using (Bitmap raw = PdfRasterizer.TryRenderPage(first.Path, first.PdfPageIndex, pw0, ph0, 1000, false))
+                    {
+                        if (raw != null)
+                            using (Bitmap rot = ImageUtil.Rotate(raw, first.Rotation))
+                                baseBmp = ImageUtil.CropNormalized(rot, first.CropL, first.CropT, first.CropR, first.CropB);
+                    }
+                }
+                else
+                {
+                    int w, h;
+                    using (Bitmap raw = ImageUtil.Load(first.Path, 1000, out w, out h))
+                    using (Bitmap rot = ImageUtil.Rotate(raw, first.Rotation))
+                        baseBmp = ImageUtil.CropNormalized(rot, first.CropL, first.CropT, first.CropR, first.CropB);
+                }
+
+                if (baseBmp == null)
+                {
+                    MessageBox.Show(this, "Tidak dapat memuat pratinjau halaman untuk redaksi.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                List<RedactionRect> working = new List<RedactionRect>();
+                foreach (RedactionRect r in first.Redactions) working.Add(r.Clone());
+                bool applyAll;
+                if (!PromptRedactOptions(baseBmp, sel.Count, items.Count, working, out applyAll))
+                    return;
+
+                IEnumerable<int> targets = applyAll ? AllIndices() : (IEnumerable<int>)sel;
+                foreach (int i in targets)
+                {
+                    items[i].Redactions.Clear();
+                    foreach (RedactionRect r in working) items[i].Redactions.Add(r.Clone());
+                    if (items[i].Tile != null) { items[i].Tile.Dispose(); items[i].Tile = null; }
+                }
+                RefreshList(sel);
+            }
+            finally
+            {
+                if (baseBmp != null) baseBmp.Dispose();
+            }
+        }
+
+        bool PromptRedactOptions(Bitmap baseBmp, int selCount, int totalCount,
+            List<RedactionRect> rects, out bool applyAll)
+        {
+            applyAll = false;
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Redaksi Area Sensitif (Permanen)";
+                dlg.Font = Font;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.ClientSize = new Size(S(680), S(470));
+
+                PictureBox preview = new PictureBox();
+                preview.Location = new Point(S(14), S(14));
+                preview.Size = new Size(S(360), S(442));
+                preview.SizeMode = PictureBoxSizeMode.Zoom;
+                preview.BackColor = Color.FromArgb(235, 235, 235);
+                preview.BorderStyle = BorderStyle.FixedSingle;
+                preview.Cursor = Cursors.Cross;
+
+                int rx = S(390);
+                Label lblHint = new Label();
+                lblHint.Text = "Seret pada pratinjau untuk menambah area redaksi:";
+                lblHint.Location = new Point(rx, S(14));
+                lblHint.AutoSize = true;
+
+                ListBox lstAreas = new ListBox();
+                lstAreas.Location = new Point(rx, S(38));
+                lstAreas.Size = new Size(S(274), S(170));
+
+                Button btnDel = new Button();
+                btnDel.Text = "Hapus Area";
+                btnDel.Location = new Point(rx, S(216));
+                btnDel.Size = new Size(S(132), S(26));
+
+                Button btnClear = new Button();
+                btnClear.Text = "Hapus Semua";
+                btnClear.Location = new Point(rx + S(142), S(216));
+                btnClear.Size = new Size(S(132), S(26));
+
+                Label lblColor = new Label();
+                lblColor.Text = "Warna blok redaksi:";
+                lblColor.Location = new Point(rx, S(258));
+                lblColor.AutoSize = true;
+
+                ComboBox cbColor = new ComboBox();
+                cbColor.DropDownStyle = ComboBoxStyle.DropDownList;
+                cbColor.Location = new Point(rx + S(124), S(254));
+                cbColor.Width = S(150);
+                cbColor.Items.AddRange(new object[] { "Hitam (Standar)", "Putih", "Abu-abu Gelap", "Merah Gelap" });
+                cbColor.SelectedIndex = 0;
+
+                CheckBox chkApplyAll = new CheckBox();
+                chkApplyAll.Location = new Point(rx, S(292));
+                chkApplyAll.AutoSize = true;
+                chkApplyAll.Text = selCount > 1
+                    ? "Terapkan ke semua halaman (" + totalCount + ") alih-alih " + selCount + " terpilih"
+                    : "Terapkan ke semua halaman (" + totalCount + ")";
+                chkApplyAll.Visible = totalCount > 1;
+
+                Label lblWarn = new Label();
+                lblWarn.Text = "Area yang diredaksi akan dibakar permanen (rasterisasi)\r\nsaat PDF disimpan sehingga teks atau gambar di bawahnya\r\ntidak dapat dipulihkan.";
+                lblWarn.Location = new Point(rx, S(326));
+                lblWarn.Size = new Size(S(274), S(60));
+                lblWarn.ForeColor = Color.FromArgb(90, 90, 90);
+
+                Button btnOk = new Button();
+                btnOk.Text = "Simpan";
+                btnOk.DialogResult = DialogResult.OK;
+                btnOk.Location = new Point(S(498), S(426));
+                btnOk.Size = new Size(S(80), S(28));
+
+                Button btnCancel = new Button();
+                btnCancel.Text = "Batal";
+                btnCancel.DialogResult = DialogResult.Cancel;
+                btnCancel.Location = new Point(S(584), S(426));
+                btnCancel.Size = new Size(S(80), S(28));
+
+                Color[] palette = new Color[] { Color.Black, Color.White, Color.FromArgb(64, 64, 64), Color.DarkRed };
+                bool dragging = false;
+                Point dragStart = Point.Empty;
+                RedactionRect activeDraft = null;
+
+                Func<RectangleF> getImgRect = delegate
+                {
+                    int cw = preview.ClientSize.Width, ch = preview.ClientSize.Height;
+                    double sc = Math.Min((double)cw / baseBmp.Width, (double)ch / baseBmp.Height);
+                    float iw = (float)(baseBmp.Width * sc);
+                    float ih = (float)(baseBmp.Height * sc);
+                    return new RectangleF((cw - iw) / 2f, (ch - ih) / 2f, iw, ih);
+                };
+
+                Action refreshPreview = delegate
+                {
+                    Bitmap view = (Bitmap)baseBmp.Clone();
+                    ImageUtil.ApplyRedactions(view, rects);
+                    if (activeDraft != null && activeDraft.W > 0 && activeDraft.H > 0)
+                    {
+                        using (Graphics g = Graphics.FromImage(view))
+                        {
+                            int dx = (int)Math.Round(activeDraft.X * view.Width);
+                            int dy = (int)Math.Round(activeDraft.Y * view.Height);
+                            int dw = Math.Max(1, (int)Math.Round(activeDraft.W * view.Width));
+                            int dh = Math.Max(1, (int)Math.Round(activeDraft.H * view.Height));
+                            using (SolidBrush br = new SolidBrush(Color.FromArgb(140, activeDraft.FillColor)))
+                                g.FillRectangle(br, dx, dy, dw, dh);
+                            using (Pen p = new Pen(Color.Red, 2f) { DashStyle = DashStyle.Dash })
+                                g.DrawRectangle(p, dx, dy, Math.Max(1, dw - 1), Math.Max(1, dh - 1));
+                        }
+                    }
+                    Image old = preview.Image;
+                    preview.Image = view;
+                    if (old != null) old.Dispose();
+                };
+
+                Action refreshList = delegate
+                {
+                    int selIdx = lstAreas.SelectedIndex;
+                    lstAreas.Items.Clear();
+                    for (int i = 0; i < rects.Count; i++)
+                    {
+                        RedactionRect r = rects[i];
+                        lstAreas.Items.Add(string.Format("#{0}  X:{1:0}% Y:{2:0}%  ({3:0}% x {4:0}%)",
+                            i + 1, r.X * 100.0, r.Y * 100.0, r.W * 100.0, r.H * 100.0));
+                    }
+                    if (selIdx >= 0 && selIdx < lstAreas.Items.Count) lstAreas.SelectedIndex = selIdx;
+                    btnDel.Enabled = lstAreas.SelectedIndex >= 0;
+                    btnClear.Enabled = rects.Count > 0;
+                };
+
+                lstAreas.SelectedIndexChanged += delegate { btnDel.Enabled = lstAreas.SelectedIndex >= 0; };
+
+                btnDel.Click += delegate
+                {
+                    int i = lstAreas.SelectedIndex;
+                    if (i >= 0 && i < rects.Count)
+                    {
+                        rects.RemoveAt(i);
+                        refreshList();
+                        refreshPreview();
+                    }
+                };
+
+                btnClear.Click += delegate
+                {
+                    rects.Clear();
+                    refreshList();
+                    refreshPreview();
+                };
+
+                preview.MouseDown += delegate(object s, MouseEventArgs e)
+                {
+                    if (e.Button != MouseButtons.Left) return;
+                    dragging = true;
+                    dragStart = e.Location;
+                    activeDraft = new RedactionRect { FillColor = palette[Math.Max(0, cbColor.SelectedIndex)] };
+                };
+
+                preview.MouseMove += delegate(object s, MouseEventArgs e)
+                {
+                    if (!dragging || activeDraft == null) return;
+                    RectangleF ir = getImgRect();
+                    float x1 = Math.Max(ir.Left, Math.Min(ir.Right, Math.Min(dragStart.X, e.X)));
+                    float y1 = Math.Max(ir.Top, Math.Min(ir.Bottom, Math.Min(dragStart.Y, e.Y)));
+                    float x2 = Math.Max(ir.Left, Math.Min(ir.Right, Math.Max(dragStart.X, e.X)));
+                    float y2 = Math.Max(ir.Top, Math.Min(ir.Bottom, Math.Max(dragStart.Y, e.Y)));
+                    activeDraft.X = (x1 - ir.Left) / ir.Width;
+                    activeDraft.Y = (y1 - ir.Top) / ir.Height;
+                    activeDraft.W = (x2 - x1) / ir.Width;
+                    activeDraft.H = (y2 - y1) / ir.Height;
+                    refreshPreview();
+                };
+
+                preview.MouseUp += delegate(object s, MouseEventArgs e)
+                {
+                    if (!dragging) return;
+                    dragging = false;
+                    if (activeDraft != null && activeDraft.W >= 0.005 && activeDraft.H >= 0.005)
+                        rects.Add(activeDraft);
+                    activeDraft = null;
+                    refreshList();
+                    refreshPreview();
+                };
+
+                refreshList();
+                refreshPreview();
+
+                dlg.AcceptButton = btnOk;
+                dlg.CancelButton = btnCancel;
+                dlg.Controls.AddRange(new Control[]
+                {
+                    preview, lblHint, lstAreas, btnDel, btnClear, lblColor, cbColor, chkApplyAll, lblWarn, btnOk, btnCancel
+                });
+                dlg.FormClosed += delegate
+                {
+                    if (preview.Image != null) { preview.Image.Dispose(); preview.Image = null; }
+                };
+
+                if (dlg.ShowDialog(this) != DialogResult.OK) return false;
+                applyAll = chkApplyAll.Visible && chkApplyAll.Checked;
+                return true;
             }
         }
 
