@@ -4,11 +4,13 @@ Aplikasi desktop Windows ringan (tanpa instalasi atau dependensi pihak ketiga) u
 
 ## Fitur Utama
 
-- **Gabung Banyak PDF:** Tambahkan lebih dari satu file `.pdf` untuk digabungkan menjadi satu dokumen.
-- **Hapus & Kelola Isi PDF:** Setiap halaman PDF ditampilkan terpisah di daftar sehingga Anda dapat menghapus halaman tertentu, menyisipkan PDF lain di tengah dokumen, atau menggandakan halaman.
-- **Gabung Gambar & PDF:** Campurkan file gambar (`JPG`, `JPEG`, `PNG`, `BMP`, `GIF`, `TIFF`, `ICO`) dan halaman PDF dalam satu urutan bebas.
-- **Atur Urutan & Rotasi:** Seret item (*drag & drop*) atau gunakan tombol **Naik** / **Turun**, serta putar halaman (`90°` kiri/kanan).
-- **Pengaturan Output Gambar:** Atur ukuran halaman (`A4`, `Letter`, atau sesuai ukuran gambar), margin, dan kualitas kompresi JPEG untuk halaman gambar, sementara halaman PDF asli dipertahankan secara *lossless*.
+- **Gabung Banyak PDF & Gambar:** Campurkan banyak file `.pdf` dan gambar (`JPG`, `JPEG`, `PNG`, `BMP`, `GIF`, `TIFF`, `ICO`) dalam satu urutan bebas, hapus halaman tertentu, sisipkan PDF lain, atau duplikat halaman.
+- **Pratinjau, Urutan, Rotasi & Crop:** Pratinjau halaman langsung di aplikasi, seret item (*drag & drop*) atau gunakan **Naik** / **Turun**, putar `90°` kiri/kanan, serta potong tepi halaman (**Potong...**).
+- **Pisah PDF & Ekspor Gambar:** Pisah dokumen menjadi beberapa file PDF (**Pisah PDF...**), ekspor halaman menjadi gambar `PNG`/`JPG` (**Ekspor Gambar...**), atau ekstrak gambar asli yang tertanam di dalam PDF (**Ekstrak Gambar...**).
+- **Nomor Halaman, Watermark & Metadata:** Tambahkan penomoran halaman, watermark teks/gambar, serta ubah metadata `/Info` (`Title`, `Author`, `Subject`, `Keywords`).
+- **Tata Letak N-up, Kompresi & Ratakan PDF:** Gabungkan `2` hingga `16` halaman per lembar (**Tata Letak N-up...**), atur kompresi JPEG/resolusi maks dan mode *Grayscale* (**Kompresi...**), serta ratakan form/anotasi (**Ratakan PDF...** mode raster atau vektor).
+- **Keamanan & Enkripsi PDF:** Lindungi PDF dengan kata sandi buka/izin dan enkripsi `RC4-128`, `AES-128`, atau `AES-256`, serta mendukung pembacaan dan pratinjau/rasterisasi PDF terenkripsi termasuk `AES-256`.
+- **Redaksi Permanen:** Tutup area sensitif pada halaman (**Redaksi...**) dengan membakarnya ke raster; penyimpanan otomatis dibatalkan jika rasterisasi gagal agar konten asli tidak bocor.
 - **Simpan Aman:** Mendukung penimpaan file PDF sumber secara aman menggunakan file sementara sebelum mengganti file tujuan.
 
 ## Pintasan Keyboard
