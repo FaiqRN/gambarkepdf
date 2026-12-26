@@ -1449,6 +1449,7 @@ namespace GambarKePdf
         }
 
         public int PageCount { get { return pages.Count; } }
+        internal bool IsEncrypted { get { return secHandler != null; } }
 
         static bool IsWs(byte b)
         {
@@ -2356,6 +2357,39 @@ namespace GambarKePdf
             return newPageId;
         }
 
+        internal void WriteDecryptedPdf(Stream outStream)
+        {
+            List<long> offs = new List<long>();
+            offs.Add(0); // 0: free head
+            offs.Add(0); // 1: Catalog
+            offs.Add(0); // 2: Pages
+
+            PdfIO.W(outStream, "%PDF-1.7\n");
+            outStream.Write(new byte[] { 0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A }, 0, 6);
+
+            offs[1] = outStream.Position;
+            PdfIO.W(outStream, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+            Dictionary<int, int> objMap = new Dictionary<int, int>();
+            List<int> pageIds = new List<int>(pages.Count);
+            for (int i = 0; i < pages.Count; i++)
+                pageIds.Add(CopyPageTo(i, 0, outStream, offs, objMap));
+
+            StringBuilder kids = new StringBuilder();
+            for (int i = 0; i < pageIds.Count; i++) kids.Append(pageIds[i]).Append(" 0 R ");
+            offs[2] = outStream.Position;
+            PdfIO.W(outStream, "2 0 obj\n<< /Type /Pages /Count " + pageIds.Count + " /Kids [ " + kids + "] >>\nendobj\n");
+
+            long xrefPos = outStream.Position;
+            StringBuilder sb = new StringBuilder();
+            sb.Append("xref\n0 ").Append(offs.Count).Append("\n");
+            sb.Append("0000000000 65535 f \n");
+            for (int k = 1; k < offs.Count; k++)
+                sb.Append(offs[k].ToString("D10", CultureInfo.InvariantCulture)).Append(" 00000 n \n");
+            sb.Append("trailer\n<< /Size ").Append(offs.Count).Append(" /Root 1 0 R >>\nstartxref\n").Append(xrefPos).Append("\n%%EOF\n");
+            PdfIO.W(outStream, sb.ToString());
+        }
+
         internal void ExtractImages(IList<int> pageIndices, string outputDir, string baseName,
             List<string> created, ref int skipped, HashSet<int> visitedObjs, Action<int> progress)
         {
@@ -2914,6 +2948,41 @@ namespace GambarKePdf
             return formId;
         }
 
+        static byte[] TryRasterizePdfPage(PageSpec spec, PdfSettings st, bool hasRedact, out int pw, out int ph, out double pageW, out double pageH)
+        {
+            pw = 0; ph = 0; pageW = 0; pageH = 0;
+            Exception renderEx = null;
+            try
+            {
+                int renderMax = (st.FlattenPdf || hasRedact) && !st.CompressPdf ? Math.Max(st.MaxPixels, 2400) : st.MaxPixels;
+                using (Bitmap raw = PdfRasterizer.TryRenderPage(spec.Path, spec.PdfPageIndex, spec.WidthPt, spec.HeightPt, renderMax, false))
+                {
+                    if (raw != null)
+                    {
+                        byte[] jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, st.Grayscale, out pw, out ph, spec.Redactions);
+                        pageW = spec.WidthPt > 0 ? spec.WidthPt : (pw * 72.0 / 96.0);
+                        pageH = spec.HeightPt > 0 ? spec.HeightPt : (ph * 72.0 / 96.0);
+                        if (spec.Rotation == 90 || spec.Rotation == 270) { double t = pageW; pageW = pageH; pageH = t; }
+                        pageW = Math.Max(1.0, pageW * (1.0 - spec.CropLeft - spec.CropRight));
+                        pageH = Math.Max(1.0, pageH * (1.0 - spec.CropTop - spec.CropBottom));
+                        return jpg;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                renderEx = ex;
+            }
+            if (hasRedact)
+            {
+                string detail = renderEx != null ? renderEx.Message : "renderer mengembalikan hasil kosong.";
+                throw new InvalidOperationException(
+                    "Gagal menerapkan redaksi pada \"" + Path.GetFileName(spec.Path) + "\" halaman " + (spec.PdfPageIndex + 1) + ": " + detail,
+                    renderEx);
+            }
+            return null;
+        }
+
         static void BuildMultiPageSheets(FileStream fs, List<long> offs, IList<PageSpec> pages, PdfSettings st,
             MultiPageLayoutSettings nup, PageOverlayContext overlay, PageNumberSettings pn, List<int> pageIds,
             Dictionary<string, PdfReader> pdfCache, Dictionary<string, Dictionary<int, int>> pdfObjMaps, Action<int> progress, PdfSecurityHandler sec = null)
@@ -2962,26 +3031,14 @@ namespace GambarKePdf
                     {
                         if (st.CompressPdf || st.Grayscale || (st.FlattenPdf && st.FlattenRaster) || hasRedact)
                         {
-                            try
+                            int pw, ph;
+                            double pwPt, phPt;
+                            byte[] jpg = TryRasterizePdfPage(spec, st, hasRedact, out pw, out ph, out pwPt, out phPt);
+                            if (jpg != null)
                             {
-                                int renderMax = (st.FlattenPdf || hasRedact) && !st.CompressPdf ? Math.Max(st.MaxPixels, 2400) : st.MaxPixels;
-                                using (Bitmap raw = PdfRasterizer.TryRenderPage(spec.Path, spec.PdfPageIndex, spec.WidthPt, spec.HeightPt, renderMax, false))
-                                {
-                                    if (raw != null)
-                                    {
-                                        int pw, ph;
-                                        byte[] jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, st.Grayscale, out pw, out ph, spec.Redactions);
-                                        double pwPt = spec.WidthPt > 0 ? spec.WidthPt : (pw * 72.0 / 96.0);
-                                        double phPt = spec.HeightPt > 0 ? spec.HeightPt : (ph * 72.0 / 96.0);
-                                        if (spec.Rotation == 90 || spec.Rotation == 270) { double t = pwPt; pwPt = phPt; phPt = t; }
-                                        pwPt = Math.Max(1.0, pwPt * (1.0 - spec.CropLeft - spec.CropRight));
-                                        phPt = Math.Max(1.0, phPt * (1.0 - spec.CropTop - spec.CropBottom));
-                                        bx2 = pwPt; by2 = phPt;
-                                        formId = WriteImageAsFormXObject(fs, offs, jpg, pw, ph, pwPt, phPt, sec);
-                                    }
-                                }
+                                bx2 = pwPt; by2 = phPt;
+                                formId = WriteImageAsFormXObject(fs, offs, jpg, pw, ph, pwPt, phPt, sec);
                             }
-                            catch { formId = -1; }
                         }
                         if (formId < 0)
                         {
@@ -3208,25 +3265,11 @@ namespace GambarKePdf
                             int pid = -1;
                             if (st.CompressPdf || st.Grayscale || (st.FlattenPdf && st.FlattenRaster) || hasRedact)
                             {
-                                try
-                                {
-                                    int renderMax = (st.FlattenPdf || hasRedact) && !st.CompressPdf ? Math.Max(st.MaxPixels, 2400) : st.MaxPixels;
-                                    using (Bitmap raw = PdfRasterizer.TryRenderPage(spec.Path, spec.PdfPageIndex, spec.WidthPt, spec.HeightPt, renderMax, false))
-                                    {
-                                        if (raw != null)
-                                        {
-                                            int pw, ph;
-                                            byte[] jpg = EncodeRotatedJpeg(raw, spec.Rotation, spec.CropLeft, spec.CropTop, spec.CropRight, spec.CropBottom, st.JpegQuality, st.Grayscale, out pw, out ph, spec.Redactions);
-                                            double pageW = spec.WidthPt > 0 ? spec.WidthPt : (pw * 72.0 / 96.0);
-                                            double pageH = spec.HeightPt > 0 ? spec.HeightPt : (ph * 72.0 / 96.0);
-                                            if (spec.Rotation == 90 || spec.Rotation == 270) { double t = pageW; pageW = pageH; pageH = t; }
-                                            pageW = Math.Max(1.0, pageW * (1.0 - spec.CropLeft - spec.CropRight));
-                                            pageH = Math.Max(1.0, pageH * (1.0 - spec.CropTop - spec.CropBottom));
-                                            pid = WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, 0, 0, pageW, pageH, overlay, pnText, sec);
-                                        }
-                                    }
-                                }
-                                catch { pid = -1; }
+                                int pw, ph;
+                                double pageW, pageH;
+                                byte[] jpg = TryRasterizePdfPage(spec, st, hasRedact, out pw, out ph, out pageW, out pageH);
+                                if (jpg != null)
+                                    pid = WriteJpegPage(fs, offs, jpg, pw, ph, pageW, pageH, 0, 0, pageW, pageH, overlay, pnText, sec);
                             }
                             if (pid < 0)
                             {
@@ -3371,19 +3414,72 @@ namespace GambarKePdf
             }
         }
 
-        static PdfDocument LoadPdfDocWithPassword(Windows.Storage.Streams.InMemoryRandomAccessStream inRas, string path)
+        static void CopyStreamToRas(Stream src, Windows.Storage.Streams.InMemoryRandomAccessStream ras)
+        {
+            byte[] buf = new byte[65536];
+            using (Windows.Storage.Streams.DataWriter dw = new Windows.Storage.Streams.DataWriter(ras.GetOutputStreamAt(0)))
+            {
+                int n;
+                while ((n = src.Read(buf, 0, buf.Length)) > 0)
+                {
+                    if (n == buf.Length) dw.WriteBytes(buf);
+                    else
+                    {
+                        byte[] tail = new byte[n];
+                        System.Buffer.BlockCopy(buf, 0, tail, 0, n);
+                        dw.WriteBytes(tail);
+                    }
+                }
+                WaitOp(dw.StoreAsync());
+                WaitOp(dw.FlushAsync());
+                dw.DetachStream();
+            }
+            ras.Seek(0);
+        }
+
+        static PdfDocument LoadPdfDocWithPassword(ref Windows.Storage.Streams.InMemoryRandomAccessStream inRas, string path)
         {
             try
             {
                 inRas.Seek(0);
                 return WaitOp(PdfDocument.LoadFromStreamAsync(inRas));
             }
-            catch
+            catch (Exception firstEx)
             {
                 string pwd = PdfPasswordCache.Get(path);
-                if (pwd == null) throw;
-                inRas.Seek(0);
-                return WaitOp(PdfDocument.LoadFromStreamAsync(inRas, pwd));
+                if (pwd != null)
+                {
+                    try
+                    {
+                        inRas.Seek(0);
+                        return WaitOp(PdfDocument.LoadFromStreamAsync(inRas, pwd));
+                    }
+                    catch { }
+                }
+
+                // Windows.Data.Pdf tidak mendukung enkripsi AES-256 (0x80048040): dekripsi lewat PdfReader.
+                PdfReader reader = new PdfReader(path);
+                if (!reader.IsEncrypted || reader.PageCount <= 0) throw firstEx;
+
+                Windows.Storage.Streams.InMemoryRandomAccessStream decRas = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+                try
+                {
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        reader.WriteDecryptedPdf(ms);
+                        ms.Position = 0;
+                        CopyStreamToRas(ms, decRas);
+                    }
+                    PdfDocument doc = WaitOp(PdfDocument.LoadFromStreamAsync(decRas));
+                    try { inRas.Dispose(); } catch { }
+                    inRas = decRas;
+                    return doc;
+                }
+                catch
+                {
+                    try { decRas.Dispose(); } catch { }
+                    throw;
+                }
             }
         }
 
@@ -3399,27 +3495,9 @@ namespace GambarKePdf
                     Windows.Storage.Streams.InMemoryRandomAccessStream inRas = new Windows.Storage.Streams.InMemoryRandomAccessStream();
                     try
                     {
-                        byte[] buf = new byte[65536];
                         using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                        using (Windows.Storage.Streams.DataWriter dw = new Windows.Storage.Streams.DataWriter(inRas.GetOutputStreamAt(0)))
-                        {
-                            int n;
-                            while ((n = fs.Read(buf, 0, buf.Length)) > 0)
-                            {
-                                if (n == buf.Length) dw.WriteBytes(buf);
-                                else
-                                {
-                                    byte[] tail = new byte[n];
-                                    System.Buffer.BlockCopy(buf, 0, tail, 0, n);
-                                    dw.WriteBytes(tail);
-                                }
-                            }
-                            WaitOp(dw.StoreAsync());
-                            WaitOp(dw.FlushAsync());
-                            dw.DetachStream();
-                        }
-                        inRas.Seek(0);
-                        cachedDoc = LoadPdfDocWithPassword(inRas, path);
+                            CopyStreamToRas(fs, inRas);
+                        cachedDoc = LoadPdfDocWithPassword(ref inRas, path);
                         cachedStream = inRas;
                         cachedPath = path;
                     }
